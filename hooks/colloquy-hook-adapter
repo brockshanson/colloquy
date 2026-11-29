@@ -1,0 +1,646 @@
+#!/usr/bin/env python3
+"""colloquy-hook-adapter — the one host adapter, driven by a host table
+(contract: hooks/CONTRACT.md §8).
+
+Every host adapter is the same program: read the host's hook payload on
+stdin, map its lifecycle event onto a renderer mode, run the shared renderer
+`hooks/colloquy-hook-render`, and carry the renderer's stdout verbatim in the
+host's output envelope, exiting 0 on every path. What differs per host is
+data, and lives in HOSTS below, one row per host:
+
+  claude   SessionStart/UserPromptSubmit; SessionEnd prunes this session;
+           no output when quiet; renderer stderr forwarded; renderer exit
+           honoured; optional session env file; plugin-config mode.
+  codex    SessionStart/UserPromptSubmit; `{}` when quiet; strict payload
+           and session-id shapes; age-based pruning (no session-end event);
+           renderer stderr dropped; inherited COLLOQUY_* stripped at this
+           boundary; the renderer's process group killed at the ceiling.
+
+Each row keeps that host's behaviour as it was when its adapter was a
+separate program; turning one host's extra behaviour on for another is a
+separate decision. The entry files the hosts are wired to
+(hooks/claude/colloquy-claude-hook, hooks/codex/colloquy-codex-hook) stay as
+shims that select their row. agy (hooks/agy/colloquy-agy-hook) is not a row
+yet: it differs in marker-gated orientation and keeps its own POSIX sh file.
+
+Invocation: colloquy-hook-adapter <host> <entry-path> [host flags...]
+The entry path is the shim's own path: renderer discovery and --help are
+relative to it, exactly as they were when the shim was the whole adapter.
+"""
+
+import sys
+sys.dont_write_bytecode = True
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shlex
+import signal
+import subprocess
+import time
+
+DIAG_CAP = 200
+STDIN_CAP = 1 << 20
+
+HANDLE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+# Capture the whole token before validating so an unsafe suffix cannot look like a valid prefix.
+HANDLE_LINE_RE = re.compile(r"COLLOQUY_HANDLE=(\S+)")
+KEY_RE = re.compile(r"^[0-9a-f]{24}$")
+SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9._-]*$")
+
+MODE_FOR_EVENT = {
+    "SessionStart": "orient",
+    "UserPromptSubmit": "delta",
+}
+
+CODEX_STRIPPED_ENV = ("COLLOQUY_HANDLE", "COLLOQUY_HOME", "COLLOQUY_HTTP",
+                      "COLLOQUY_HTTP_READS", "COLLOQUY_DB", "COLLOQUY_SESSION",
+                      "COLLOQUY_COIN_PREFIX")
+
+_prog = "colloquy-hook-adapter"
+
+
+class Done(Exception):
+    """End the hook now with this stdout (the row's quiet answer by default)."""
+
+    def __init__(self, out=None, code=0):
+        super().__init__(out)
+        self.out = out
+        self.code = code
+
+
+def diag(msg):
+    """One bounded line on stderr. Neither host injects hook stderr into the
+    prompt on a zero exit, and this adapter always exits zero (§8.3)."""
+    try:
+        sys.stderr.write(("%s: %s" % (_prog, msg))[:DIAG_CAP] + "\n")
+    except Exception:
+        pass
+
+
+def session_key(session):
+    """Same derivation the renderer uses for its cursor file (contract §5)."""
+    return hashlib.sha256(session.encode("utf-8", "replace")).hexdigest()[:24]
+
+
+def claude_state_dir():
+    base = os.environ.get("XDG_STATE_HOME") or os.path.join(
+        os.path.expanduser("~"), ".local", "state")
+    return os.path.join(base, "colloquy", "claude-hook")
+
+
+def claude_render(entry):
+    here = os.path.dirname(os.path.realpath(entry))
+    return os.path.join(os.path.dirname(here), "colloquy-hook-render")
+
+
+def read_payload():
+    """Parse the hook JSON object on stdin. Anything else is not an event we
+    understand, and an event we do not understand is a no-op."""
+    try:
+        raw = sys.stdin.buffer.read(STDIN_CAP)
+    except Exception:
+        return {}
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw.decode("utf-8", "replace"))
+    except ValueError:
+        diag("hook payload was not JSON")
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def field(payload, name):
+    """A host-supplied string field, or '' — never a coerced non-string.
+
+    §8.1: map only lifecycle fields the host actually supplies. A field the
+    host omitted stays absent rather than being invented from a neighbour.
+    """
+    value = payload.get(name)
+    return value if isinstance(value, str) else ""
+
+
+def claude_event_session(args):
+    """Claude supplies session_id on every lifecycle hook; transcript_path is
+    the documented fallback for hosts/versions that omit it. Both are opaque
+    to us — they are hashed, never used as a path. The host-supplied event
+    wins; --event is only the install-time fallback for a Claude build that
+    omits hook_event_name (§8.1: never invented from a neighbour)."""
+    payload = read_payload()
+    event = field(payload, "hook_event_name") or (args.event or "")
+    sid = field(payload, "session_id").strip()
+    if not sid:
+        sid = field(payload, "transcript_path").strip()
+    return event, sid[:512]
+
+
+def env_file_path(state_dir, key):
+    """Destination validation, before any write.
+
+    The basename is built from a 24-hex session key, so no host-supplied
+    value reaches the path at all; the checks below defend the DIRECTORY,
+    which is the part an attacker could have swapped.
+    """
+    if not KEY_RE.match(key):
+        raise ValueError("session key is not 24 hex chars")
+    if not state_dir or not os.path.isabs(state_dir):
+        raise ValueError("state dir is not an absolute path")
+    if os.path.islink(state_dir):
+        raise ValueError("state dir is a symlink")
+    if not os.path.isdir(state_dir):
+        raise ValueError("state dir is not a directory")
+    target = os.path.join(state_dir, "session-%s.env" % key)
+    if os.path.dirname(os.path.abspath(target)) != os.path.abspath(state_dir):
+        raise ValueError("env path escaped the state dir")
+    return target
+
+
+def write_session_env(args, key, handle, cursor):
+    """Write the session-scoped env file, or write nothing at all.
+
+    Session-scoped: one file per session key, inside the adapter's own state
+    dir. Never a shell profile, never a Claude settings file, never pane-wide.
+    """
+    if not HANDLE_RE.match(handle or ""):
+        diag("refusing env export: handle failed validation")
+        return None
+    try:
+        target = env_file_path(args.state_dir, key)
+    except ValueError as exc:
+        diag("refusing env export: %s" % exc)
+        return None
+    body = (
+        "# %s — session-scoped identity for THIS Claude session only.\n"
+        "# Not pane-wide. Source it in a session wrapper if you want it;\n"
+        "# never run `colloquy join` (concurrent sessions clobber it).\n"
+        "COLLOQUY_HANDLE=%s\n"
+        "COLLOQUY_HOOK_CURSOR=%s\n"
+    ) % (_prog, shlex.quote(handle), shlex.quote(cursor))
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(target, flags, 0o600)
+    except OSError as exc:
+        diag("refusing env export: cannot open destination (%s)"
+             % exc.__class__.__name__)
+        return None
+    try:
+        os.fchmod(fd, 0o600)
+        os.write(fd, body.encode("utf-8"))
+    except OSError:
+        diag("env export failed mid-write")
+        return None
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    return target
+
+
+def prune_session(args, key):
+    """Remove only THIS session's state (contract §5: never a sibling's)."""
+    if not KEY_RE.match(key):
+        return
+    for name in ("cursor-%s" % key, "session-%s.env" % key,
+                 "backoff-%s" % key):
+        path = os.path.join(args.state_dir, name)
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+PLUGIN_OPTIONS = ("colloquy", "prefix", "http", "home", "prompt_digest")
+
+
+def apply_plugin_config(args):
+    """# Plugin mode: one source for the four selectors.
+    # Exec hooks cannot interpolate an option the person never saved (Claude
+    # Code 2.1.301 refuses the hook), so hooks.json names none. Defaults come
+    # from the manifest beside us; a value saved through `claude plugin
+    # configure` arrives as CLAUDE_PLUGIN_OPTION_<KEY>, present (possibly
+    # empty) only when saved. These are the host's record of the person's
+    # explicit choice, not an inherited COLLOQUY_* (§8.2 still holds).
+    """
+    with open(args.plugin_config, encoding="utf-8") as f:
+        fields = json.load(f).get("userConfig") or {}
+    for key in PLUGIN_OPTIONS:
+        env = "CLAUDE_PLUGIN_OPTION_" + key.upper()
+        value = os.environ[env] if env in os.environ else \
+            (fields.get(key) or {}).get("default", "")
+        if not isinstance(value, str):
+            raise ValueError("plugin option %s is not a string" % key)
+        if key == "prompt_digest" and value not in ("", "all", "off", "orient-only", "mentions-only"):
+            raise ValueError("plugin option prompt_digest is invalid")
+        if key == "home":
+            args.home = value or None
+        elif key == "colloquy":
+            args.colloquy = value or "colloquy"
+        elif key == "prefix":
+            args.prefix = value or "claude"
+        elif key == "prompt_digest":
+            args.prompt_digest = value or "all"
+        else:
+            args.http = value
+
+
+def claude_parser():
+    ap = argparse.ArgumentParser(
+        prog=_prog, add_help=True,
+        description="opt-in Claude lifecycle adapter over the shared colloquy "
+                    "hook renderer (contract: hooks/CONTRACT.md §8)")
+    ap.add_argument("--render", default=None,
+                    help="path to colloquy-hook-render (default: sibling)")
+    ap.add_argument("--colloquy", default="colloquy",
+                    help="path to the colloquy CLI (default: PATH lookup)")
+    ap.add_argument("--state-dir", default=None,
+                    help="adapter-owned cursor/env state dir")
+    ap.add_argument("--http", default="",
+                    help="COLLOQUY_HTTP value ('' = direct SQLite); always "
+                         "passed explicitly, never inherited")
+    ap.add_argument("--home", default=None, help="COLLOQUY_HOME store root")
+    ap.add_argument("--no-inherit-store", action="store_true",
+                    help="plugin mode: never inherit COLLOQUY_DB/HOME")
+    ap.add_argument("--plugin-config", default=None, metavar="PLUGIN_JSON",
+                    help="plugin mode: take the colloquy, prefix, http, home and prompt_digest options from "
+                         "this manifest's userConfig defaults, overridden by "
+                         "the host's saved CLAUDE_PLUGIN_OPTION_* values")
+    ap.add_argument("--db", default=None,
+                    help="COLLOQUY_DB database file (outranks --home)")
+    ap.add_argument("--handle", default=None,
+                    help="explicit handle override (renderer conformance)")
+    ap.add_argument("--prefix", default="claude",
+                    help="coin prefix when minting (default: claude)")
+    ap.add_argument("--prompt-digest", default="all",
+                    choices=["all", "off", "orient-only", "mentions-only"],
+                    help="prompt context policy (default all)")
+    ap.add_argument("--timeout", type=float, default=5.0,
+                    help="renderer wall-clock budget in seconds (default 5)")
+    ap.add_argument("--max-bytes", type=int, default=None,
+                    help="renderer stdout byte bound (renderer default 4096)")
+    ap.add_argument("--count", type=int, default=None,
+                    help="max messages the renderer may show")
+    ap.add_argument("--env-file", action="store_true",
+                    help="also write a session-scoped env file (opt-in)")
+    ap.add_argument("--event", default=None,
+                    help="fallback hook_event_name when the payload omits it")
+    return ap
+
+
+def claude_args(argv, entry):
+    try:
+        args = claude_parser().parse_args(argv)
+    except SystemExit as exc:
+        code = exc.code if isinstance(exc.code, int) else 2
+        if code != 0:
+            diag("invocation error; hook is a no-op this prompt")
+        raise Done()
+    if args.plugin_config:
+        try:
+            apply_plugin_config(args)
+        except (OSError, ValueError) as exc:
+            diag("plugin config unreadable (%s); hook is a no-op this prompt"
+                 % exc.__class__.__name__)
+            raise Done()
+    if args.render is None:
+        args.render = claude_render(entry)
+    if args.state_dir is None:
+        args.state_dir = claude_state_dir()
+    args.state_dir = os.path.abspath(os.path.expanduser(args.state_dir))
+    if args.timeout <= 0:
+        args.timeout = 5.0
+    args.timeout = str(args.timeout)
+    args.max_age_days = 0
+    return args
+
+
+def codex_help(entry):
+    """The entry shim's leading comment block, as its bash form printed it."""
+    try:
+        with open(entry, encoding="utf-8") as fh:
+            lines = fh.read().splitlines()[1:]
+    except OSError:
+        return ""
+    out = []
+    for ln in lines:
+        if not ln.startswith("#"):
+            break
+        out.append(re.sub(r"^# ?", "", ln))
+    return "\n".join(out) + "\n"
+
+
+def codex_args(argv, entry):
+    """The bash adapter's flag loop: a value flag with nothing after it ends
+    the hook quietly; an unknown argument is reported and skipped."""
+    a = argparse.Namespace(
+        render="", colloquy="", state_dir="", http="", home="", db="",
+        timeout="5", prefix="codex", prompt_digest="all", max_age_days="14", handle=None,
+        max_bytes=None, count=None, env_file=False, no_inherit_store=False)
+    names = {"--render": "render", "--colloquy": "colloquy",
+             "--state-dir": "state_dir", "--http": "http", "--home": "home",
+             "--db": "db", "--max-age-days": "max_age_days",
+             "--timeout": "timeout", "--prefix": "prefix",
+             "--prompt-digest": "prompt_digest"}
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg in names:
+            if i + 1 >= len(argv):
+                raise Done()
+            setattr(a, names[arg], argv[i + 1])
+            i += 2
+        elif arg in ("-h", "--help"):
+            raise Done(codex_help(entry))
+        else:
+            diag("ignoring unknown argument: %s" % arg)
+            i += 1
+    # Discovery, prefix-neutral: the renderer normally sits one directory up
+    # from the entry (hooks/colloquy-hook-render), whatever prefix the tree
+    # lives at.
+    if not a.render:
+        here = os.path.dirname(os.path.abspath(entry))
+        for cand in (os.path.join(here, "..", "colloquy-hook-render"),
+                     os.path.join(here, "colloquy-hook-render")):
+            if os.path.isfile(cand):
+                a.render = cand
+                break
+    if not a.render or not os.path.isfile(a.render):
+        diag("renderer not found")
+        raise Done()
+    a.colloquy = a.colloquy or "colloquy"
+    if not a.state_dir:
+        # Joined with a literal slash: lint-private's dangling-reference check
+        # would otherwise read the bare quoted name as the repo's export-excluded
+        # agent config directory. This is Codex's home under $HOME, not that
+        # directory.
+        base = os.environ.get("CODEX_HOME") or (
+            (os.environ.get("HOME") or os.environ.get("TMPDIR") or "/tmp")
+            .rstrip("/") + "/.codex")
+        a.state_dir = os.path.join(base, "colloquy-hook-state")
+    a.home = a.home or None
+    a.db = a.db or None
+    if not re.fullmatch(r"[0-9]+", a.max_age_days or ""):
+        a.max_age_days = "14"
+    a.max_age_days = int(a.max_age_days)
+    if not re.fullmatch(r"[0-9.]+", a.timeout or ""):
+        a.timeout = "5"
+    return a
+
+
+def codex_event_session(args):
+    """One parse, two fields, both plain tokens. Any malformed payload fails
+    open; nothing from the payload ever reaches a shell or a path."""
+    try:
+        raw = sys.stdin.buffer.read(STDIN_CAP)
+    except Exception:
+        raise Done()
+    if not raw.rstrip(b"\n"):  # `$(head -c ...)` dropped trailing newlines
+        raise Done()
+    try:
+        d = json.loads(raw.decode("utf-8"))
+        if not isinstance(d, dict):
+            raise ValueError("not an object")
+        ev = d.get("hook_event_name") or ""
+        sid = d.get("session_id") or ""
+        if not isinstance(ev, str) or not isinstance(sid, str):
+            raise ValueError("bad types")
+        if not SAFE_TOKEN_RE.match(ev) or not SAFE_TOKEN_RE.match(sid):
+            raise ValueError("unsupported shape")
+    except Exception:
+        diag("malformed or unsupported hook payload")
+        raise Done()
+    # re's `$` also matches before one final newline. The two fields are
+    # printed one per line; read them back the same way, or a trailing
+    # newline on the event would push the session id off its line.
+    lines = ("%s\n%s\n" % (ev, sid)).split("\n")
+    ev, sid = lines[0], lines[1]
+    if ev not in MODE_FOR_EVENT:
+        raise Done()
+    if not sid:
+        diag("empty session_id")
+        raise Done()
+    if len(sid) > 200:
+        diag("session_id too long")
+        raise Done()
+    return ev, sid
+
+
+def age_prune(state_dir, days):
+    """Adapters own pruning of dead cursor files (CONTRACT §5). Codex has no
+    session-end hook, so this is age-based, like the agy adapter: only the
+    renderer's own cursor-* and backoff-* files in THIS state dir, untouched
+    for more than `days` whole days (find -mtime +days)."""
+    if days <= 0 or not os.path.isdir(state_dir):
+        return
+    now = time.time()
+    try:
+        names = os.listdir(state_dir)
+    except OSError:
+        return
+    for name in names:
+        if not name.startswith(("cursor-", "backoff-")):
+            continue
+        path = os.path.join(state_dir, name)
+        try:
+            st = os.lstat(path)
+            if not os.path.isfile(path) or os.path.islink(path):
+                continue
+            if int((now - st.st_mtime) // 86400) > days:
+                os.unlink(path)
+        except OSError:
+            pass
+
+
+HOSTS = {
+    "claude": dict(
+        prog="colloquy-claude-hook",
+        args=claude_args,
+        event_session=claude_event_session,
+        prune_events=("SessionEnd",),
+        quiet="",
+        newline=False,
+        no_session_diag="no session_id/transcript_path in payload; "
+                        "nothing to scope to",
+        makedirs=True,
+        forward_stderr=True,
+        honour_exit=True,
+        strip_env=False,
+        kill_group=False,
+        env_file=True,
+    ),
+    "codex": dict(
+        prog="colloquy-codex-hook",
+        args=codex_args,
+        event_session=codex_event_session,
+        prune_events=(),
+        quiet="{}\n",
+        newline=True,
+        no_session_diag=None,  # codex_event_session refuses it first
+        makedirs=False,
+        forward_stderr=False,
+        honour_exit=False,
+        strip_env=True,
+        kill_group=True,
+        env_file=False,
+    ),
+}
+
+
+def resolve_store(args):
+    """Pick the store the session's own CLI would use.
+
+    Baked flags are explicit configuration and win as a pair (the renderer
+    passes both on, and the CLI ranks --db over --home). With neither baked,
+    honour the inherited COLLOQUY_DB / COLLOQUY_HOME by the same path precedence rule the
+    CLI applies; an empty value counts as unset, as it does there. Transport
+    (COLLOQUY_HTTP) is deliberately NOT read here.
+    """
+    if args.no_inherit_store or args.db or args.home:
+        return
+    args.db = os.environ.get("COLLOQUY_DB") or None
+    args.home = os.environ.get("COLLOQUY_HOME") or None
+
+
+def run_render(row, args, mode, session):
+    """Invoke the shared renderer. Returns its stdout, or '' on any failure."""
+    cmd = [
+        sys.executable, "-I", args.render,
+        "--mode", mode,
+        "--session", session,
+        "--state-dir", args.state_dir,
+        "--colloquy", args.colloquy,
+        "--http", args.http,
+        "--prefix", args.prefix,
+        "--prompt-digest", args.prompt_digest,
+        "--timeout", args.timeout,
+    ]
+    if args.handle:
+        cmd += ["--handle", args.handle]
+    if args.home:
+        cmd += ["--home", args.home]
+    if args.db:
+        cmd += ["--db", args.db]
+    if args.max_bytes is not None:
+        cmd += ["--max-bytes", str(args.max_bytes)]
+    if args.count is not None:
+        cmd += ["--count", str(args.count)]
+    env = None
+    if row["strip_env"]:
+        env = {k: v for k, v in os.environ.items()
+               if k not in CODEX_STRIPPED_ENV}
+    try:
+        hard = max(1.0, float(args.timeout) + 5.0)
+    except ValueError:
+        return ""
+    try:
+        proc = subprocess.Popen(
+            cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE if row["forward_stderr"]
+            else subprocess.DEVNULL,
+            start_new_session=row["kill_group"])
+    except FileNotFoundError:
+        diag("renderer not found (%s)" % args.render)
+        return ""
+    except Exception as exc:
+        diag("renderer could not be run: %s" % exc.__class__.__name__)
+        return ""
+    try:
+        out, err = proc.communicate(timeout=hard)
+    except subprocess.TimeoutExpired:
+        try:
+            if row["kill_group"]:
+                os.killpg(proc.pid, signal.SIGKILL)  # renderer + CLI children
+            else:
+                proc.kill()
+        except OSError:
+            pass
+        proc.communicate()
+        if row["forward_stderr"]:
+            diag("renderer exceeded the hard %.0fs ceiling" % hard)
+        return ""
+    except Exception as exc:
+        diag("renderer could not be run: %s" % exc.__class__.__name__)
+        return ""
+    if err:
+        try:
+            sys.stderr.buffer.write(err[:DIAG_CAP * 8])
+        except Exception:
+            pass
+    if row["honour_exit"] and proc.returncode != 0:
+        diag("renderer exited %d; injecting nothing" % proc.returncode)
+        return ""
+    return out.decode("utf-8", "replace")
+
+
+def run(row, argv, entry):
+    args = row["args"](argv, entry)
+    resolve_store(args)
+    event, session = row["event_session"](args)
+
+    if event in row["prune_events"]:
+        if session:
+            prune_session(args, session_key(session))
+        raise Done()
+    mode = MODE_FOR_EVENT.get(event)
+    if mode is None:
+        raise Done()
+    if not session:
+        diag(row["no_session_diag"])
+        raise Done()
+    age_prune(args.state_dir, args.max_age_days)
+    if row["makedirs"]:
+        try:
+            os.makedirs(args.state_dir, mode=0o700, exist_ok=True)
+        except OSError:
+            pass
+
+    out = run_render(row, args, mode, session)
+
+    if row["env_file"] and args.env_file and mode == "orient" and out:
+        key = session_key(session)
+        found = HANDLE_LINE_RE.search(out)
+        if found:
+            write_session_env(args, key, found.group(1),
+                              os.path.join(args.state_dir, "cursor-%s" % key))
+        else:
+            diag("no validated handle in renderer output; no env export")
+
+    if not out:
+        raise Done()
+    return json.dumps({"hookSpecificOutput": {
+        "hookEventName": event, "additionalContext": out}},
+        ensure_ascii=True) + ("\n" if row["newline"] else "")
+
+
+def main(host, entry, argv):
+    """Run one host row. Always exits 0 (§8.3); a crash is a host success."""
+    global _prog
+    row = HOSTS.get(host)
+    if row is None:
+        diag("unknown host %r" % host)
+        return 0
+    _prog = row["prog"]
+    try:
+        text = run(row, argv, entry)
+    except Done as d:
+        text = row["quiet"] if d.out is None else d.out
+    except BaseException as exc:
+        diag("unexpected %s" % exc.__class__.__name__)
+        text = row["quiet"]
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except Exception:
+        pass
+    return 0
+
+
+if __name__ == "__main__":
+    if len(sys.argv) < 3:
+        sys.stderr.write("usage: colloquy-hook-adapter <host> <entry-path> "
+                         "[flags...]\n")
+        sys.exit(0)
+    sys.exit(main(sys.argv[1], sys.argv[2], sys.argv[3:]))

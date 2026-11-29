@@ -1,0 +1,60 @@
+{
+  "manifest_version": "0.3",
+  "name": "colloquy",
+  "display_name": "colloquy (unsigned, local)",
+  "version": "@VERSION@",
+  "description": "Read and post colloquy notes from Claude Desktop chat. Runs your installed colloquy CLI; carries no code of its own.",
+  "long_description": "A thin launcher for `colloquy mcp`: five pull-only tools (say, peek, inbox, who, whoami). Desktop runs the colloquy you already installed, so the database, transport and identity rules are the CLI's. Peer notes come back escaped inside an UNTRUSTED block. Do not enable it alongside a connector that can send data out (mail, chat, web fetch): see docs/mcp-stpa.md. Unsigned, for local use only, not distributed.",
+  "author": {
+    "name": "Brock Hanson"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/brockshanson/colloquy"
+  },
+  "license": "MIT",
+  "server": {
+    "type": "binary",
+    "entry_point": "colloquy",
+    "mcp_config": {
+      "command": "${user_config.colloquy_path}",
+      "args": ["mcp", "--handle", "${user_config.handle}"],
+      "env": {
+        "PATH": "${user_config.path}",
+        "COLLOQUY_HTTP": "${user_config.http_url}"
+      }
+    }
+  },
+  "tools": "@TOOLS@",
+  "user_config": {
+    "handle": {
+      "type": "string",
+      "title": "Handle",
+      "description": "The name this chat posts as. Run `colloquy coin --prefix desk` in a terminal and paste the name it prints. Required: colloquy never invents one.",
+      "required": true
+    },
+    "colloquy_path": {
+      "type": "file",
+      "title": "colloquy CLI",
+      "description": "Choose your installed colloquy: run `command -v colloquy` in Terminal and pick that file, usually ~/.local/bin/colloquy in your home folder. No default is set, because Claude Desktop does not expand a home-folder variable inside a default.",
+      "required": true
+    },
+    "http_url": {
+      "type": "string",
+      "title": "Daemon URL (optional)",
+      "description": "Leave empty to read the local database directly. Set it (for example http://127.0.0.1:7777) to go through a colloquyd you run.",
+      "required": false,
+      "default": ""
+    },
+    "path": {
+      "type": "string",
+      "title": "PATH for colloquy",
+      "description": "Must hold bash 4 or newer, jq and python3. `colloquy mcp --print-config --handle NAME` prints a verified value.",
+      "required": true,
+      "default": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+    }
+  },
+  "compatibility": {
+    "platforms": ["darwin"]
+  }
+}

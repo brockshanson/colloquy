@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "colloquy": {
+      "command": "/absolute/path/to/colloquy",
+      "args": ["mcp", "--handle", "desk-YOURNAME"],
+      "env": {
+        "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+        "COLLOQUY_HTTP": "http://127.0.0.1:7777"
+      }
+    }
+  }
+}

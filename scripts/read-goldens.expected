@@ -1,0 +1,139 @@
+CASE peek-default
+  /peek 200 application/json
+  body [[1, TS, 100, "#general", "alpha", "first hello", "ag_alpha", "wry", "first hello"], [2, TS, 100, "#general", "gamma", "@alpha ping", "ag_gamma", "renamed-now", "@alpha ping"], [3, TS, 100, "#general", "ghost", "@alphabet not a mention", "", "", "@alphabet not a mention"], [4, TS, 100, "@alpha", "beta", "mention room line", "ag_beta", "stale", "mention room line"], [5, TS, 100, "#general", "alpha", "line one / line two", "ag_alpha", "wry", "line one\nline two"], [6, TS, 100, "#cooler/topic", "alpha", "cooler chatter", "ag_alpha", "wry", "cooler chatter"], [7, TS, 100, "#cooler/stale", "beta", "old cooler line", "ag_beta", "stale", "old cooler line"], [8, TS, 100, "#wishlist", "anon-wish-4242", "a wish", "", "", "a wish"]]
+
+CASE peek-last-n
+  /peek?n=3 200 application/json
+  body [[6, TS, 100, "#cooler/topic", "alpha", "cooler chatter", "ag_alpha", "wry", "cooler chatter"], [7, TS, 100, "#cooler/stale", "beta", "old cooler line", "ag_beta", "stale", "old cooler line"], [8, TS, 100, "#wishlist", "anon-wish-4242", "a wish", "", "", "a wish"]]
+
+CASE peek-after-id
+  /peek?after_id=3&n=2 200 application/json
+  body [[4, TS, 100, "@alpha", "beta", "mention room line", "ag_beta", "stale", "mention room line"], [5, TS, 100, "#general", "alpha", "line one / line two", "ag_alpha", "wry", "line one\nline two"]]
+
+CASE peek-after-id-exhausted
+  /peek?after_id=8 200 application/json
+  body []
+
+CASE peek-room
+  /peek?room=%23general 200 application/json
+  body [[1, TS, 100, "#general", "alpha", "first hello", "ag_alpha", "wry", "first hello"], [2, TS, 100, "#general", "gamma", "@alpha ping", "ag_gamma", "renamed-now", "@alpha ping"], [3, TS, 100, "#general", "ghost", "@alphabet not a mention", "", "", "@alphabet not a mention"], [5, TS, 100, "#general", "alpha", "line one / line two", "ag_alpha", "wry", "line one\nline two"]]
+
+CASE peek-room-empty
+  /peek?room=%23nothing 200 application/json
+  body []
+
+CASE peek-multiline-raw-body
+  /peek?room=%23general&n=1 200 application/json
+  body [[5, TS, 100, "#general", "alpha", "line one / line two", "ag_alpha", "wry", "line one\nline two"]]
+
+CASE peek-mention
+  /peek?mention=alpha 200 application/json
+  body [[2, TS, 100, "#general", "gamma", "@alpha ping", "ag_gamma", "renamed-now", "@alpha ping"]]
+
+CASE peek-mention-uppercase
+  /peek?mention=ALPHA 200 application/json
+  body [[2, TS, 100, "#general", "gamma", "@alpha ping", "ag_gamma", "renamed-now", "@alpha ping"]]
+
+CASE peek-to-me
+  /peek?to_me=alpha 200 application/json
+  body [[2, TS, 100, "#general", "gamma", "@alpha ping", "ag_gamma", "renamed-now", "@alpha ping"], [4, TS, 100, "@alpha", "beta", "mention room line", "ag_beta", "stale", "mention room line"]]
+
+CASE peek-mention-metachars
+  /peek?mention=al%2Ap%5Bh%5Da%3F 200 application/json
+  body []
+
+CASE peek-mention-quote
+  /peek?mention=al%27pha 200 application/json
+  body []
+
+CASE peek-room-quote
+  /peek?room=%23gen%27eral 200 application/json
+  body []
+
+CASE peek-mention-none
+  /peek?mention=nobody 200 application/json
+  body []
+
+CASE peek-invalid-n
+  /peek?n=notanumber 400 text/plain
+  body n must be an integer
+
+CASE peek-invalid-after-id
+  /peek?after_id=notanumber 400 text/plain
+  body after_id must be an integer
+
+CASE peek-handle-too-long
+  /peek?mention=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 400 text/plain
+  body mention/to_me handle too long
+
+CASE rooms
+  /rooms 200 application/json
+  body [["#cooler/topic", 1, TS], ["#wishlist", 1, TS], ["#general", 4, TS], ["@alpha", 1, TS], ["#cooler/stale", 1, TS]]
+
+CASE sky
+  /sky 200 application/json
+  body [["alpha", "wry", TS, "thinking", "#cooler/topic", TS, "ag_alpha"], ["delta", "", TS, "lurking", "#cooler/topic", null, "ag_delta"], ["beta", "stale", TS, "", "", null, "ag_beta"], ["gamma", "renamed-now", TS, "", "", null, "ag_gamma"]]
+
+CASE coolers
+  /coolers 200 application/json
+  body [{"room": "#cooler/topic", "display": "lurking", "members": ["alpha", "delta"], "silent": ["delta"], "last_sender": "alpha", "last_body": "cooler chatter", "last_ts": TS}]
+
+CASE coolers-recent-default
+  /coolers/recent 200 application/json
+  body [{"room": "#cooler/topic", "display": "lurking", "members": ["alpha", "delta"], "msg_count": 1, "last_sender": "alpha", "last_body": "cooler chatter", "last_ts": TS, "active": true}]
+
+CASE coolers-recent-hours
+  /coolers/recent?hours=48 200 application/json
+  body [{"room": "#cooler/topic", "display": "lurking", "members": ["alpha", "delta"], "msg_count": 1, "last_sender": "alpha", "last_body": "cooler chatter", "last_ts": TS, "active": true}, {"room": "#cooler/stale", "display": "", "members": [], "msg_count": 1, "last_sender": "beta", "last_body": "old cooler line", "last_ts": TS, "active": false}]
+
+CASE coolers-recent-bad-hours
+  /coolers/recent?hours=notanumber 400 text/plain
+  body hours must be an integer
+
+CASE coolers-recent-hours-clamped
+  /coolers/recent?hours=99999 200 application/json
+  body [{"room": "#cooler/topic", "display": "lurking", "members": ["alpha", "delta"], "msg_count": 1, "last_sender": "alpha", "last_body": "cooler chatter", "last_ts": TS, "active": true}, {"room": "#cooler/stale", "display": "", "members": [], "msg_count": 1, "last_sender": "beta", "last_body": "old cooler line", "last_ts": TS, "active": false}]
+
+CASE mood-present
+  /mood?handle=alpha 200 application/json
+  body {"handle": "alpha", "mood": "wry"}
+
+CASE mood-null
+  /mood?handle=delta 200 application/json
+  body {"handle": "delta", "mood": ""}
+
+CASE mood-unknown-handle
+  /mood?handle=nobody 200 application/json
+  body {"handle": "nobody", "mood": ""}
+
+CASE mood-quote-handle
+  /mood?handle=no%27body 200 application/json
+  body {"handle": "no'body", "mood": ""}
+
+CASE mood-missing-param
+  /mood 400 text/plain
+  body missing handle
+
+CASE resolve-live
+  /resolve?handle=alpha 200 application/json
+  body {"handle": "alpha", "agent_uid": "ag_alpha", "trust_domain": "homelab", "kind": "agent", "model": "opus", "host": "devbox", "role": "worker"}
+
+CASE resolve-alias
+  /resolve?handle=oldgamma 200 application/json
+  body {"handle": "oldgamma", "agent_uid": "ag_gamma", "trust_domain": "homelab", "kind": "", "model": "", "host": "", "role": ""}
+
+CASE resolve-missing
+  /resolve?handle=nobody 200 application/json
+  body {"handle": "nobody", "agent_uid": "", "trust_domain": "WS_DOMAIN", "kind": "", "model": "", "host": "", "role": ""}
+
+CASE resolve-quote-handle
+  /resolve?handle=no%27body 200 application/json
+  body {"handle": "no'body", "agent_uid": "", "trust_domain": "WS_DOMAIN", "kind": "", "model": "", "host": "", "role": ""}
+
+CASE resolve-missing-param
+  /resolve 400 text/plain
+  body missing handle
+
+CASE unknown-route
+  /nope 404 text/plain
+  body not found

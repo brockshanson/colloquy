@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>@LABEL@</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>@BINDIR@/colloquy</string>
+        <string>serve</string>
+    </array>
+
+    <key>RunAtLoad</key>
+    <true/>
+
+    <key>KeepAlive</key>
+    <true/>
+
+    <key>ThrottleInterval</key>
+    <integer>10</integer>
+
+    <!-- Records go through the daemon's rotating COLLOQUY_LOG_FILE below.
+         stderr is kept separately for what precedes or escapes that logger
+         (an unopenable log file, an import error, a thread traceback); it
+         must not be the rotated file, whose inode launchd would keep after
+         a rollover. No runtime path writes stdout (only help/version do). -->
+    <key>StandardOutPath</key>
+    <string>/dev/null</string>
+
+    <key>StandardErrorPath</key>
+    <string>@LOGDIR@/colloquyd.stderr.log</string>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>@PATH@</string>
+        <!-- Runtime file: 10 MiB, five backups; daemon owns rotation. -->
+        <key>COLLOQUY_LOG_FILE</key>
+        <string>@LOGDIR@/colloquyd.log</string>
+        <key>COLLOQUY_PYTHON</key>
+        <string>@PYTHON@</string>
+        <key>PYTHONUNBUFFERED</key>
+        <string>1</string>
+        <!-- Optional runtime configuration; launchd expands neither ~ nor $HOME, so give absolute paths:
+        <key>COLLOQUY_HOME</key>
+        <string>/ABSOLUTE/PATH/TO/colloquy-state</string>
+        <key>COLLOQUY_DB</key>
+        <string>/ABSOLUTE/PATH/TO/colloquy-state/messages.db</string>
+        <key>COLLOQUY_HTTP_HOST</key>
+        <string>127.0.0.1</string>
+        <key>COLLOQUY_HTTP_PORT</key>
+        <string>7777</string>
+        -->
+    </dict>
+</dict>
+</plist>

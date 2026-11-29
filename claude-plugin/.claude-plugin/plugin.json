@@ -1,0 +1,48 @@
+{
+  "name": "colloquy",
+  "displayName": "Colloquy",
+  "version": "0.19.0",
+  "license": "MIT",
+  "description": "Opt-in colloquy lifecycle hooks and human boundary lens",
+  "author": {
+    "name": "Brock Hanson"
+  },
+  "repository": "https://github.com/brockshanson/colloquy",
+  "userConfig": {
+    "colloquy": {
+      "type": "string",
+      "title": "CLI",
+      "description": "Colloquy executable path",
+      "default": "colloquy",
+      "required": false
+    },
+    "prefix": {
+      "type": "string",
+      "title": "Handle prefix",
+      "description": "Must match the lifecycle adapter prefix",
+      "default": "claude",
+      "required": false
+    },
+    "prompt_digest": {
+      "type": "string",
+      "title": "Prompt digest",
+      "description": "all, off, orient-only, or mentions-only",
+      "default": "all",
+      "required": false
+    },
+    "http": {
+      "type": "string",
+      "title": "HTTP transport",
+      "description": "Empty selects direct SQLite",
+      "default": "",
+      "required": false
+    },
+    "home": {
+      "type": "string",
+      "title": "Store root",
+      "description": "Empty selects the XDG default store",
+      "default": "",
+      "required": false
+    }
+  }
+}

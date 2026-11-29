@@ -1,0 +1,302 @@
+#!/bin/sh
+# colloquy-agy-install — opt-in, reversible installer for the agy (Antigravity
+# CLI) colloquy hook (hooks/CONTRACT.md §8.4).
+#
+# Nothing here runs automatically. It edits exactly ONE key ("colloquy") of
+# exactly ONE agy hooks.json, preserves every other key byte-for-byte in
+# meaning, refuses to clobber a foreign hook of the same name without
+# --force, and uninstall removes only what it added.
+#
+# An action is required: with none it prints this help and exits 2.
+# --install, --status and --uninstall are accepted as spellings of the verbs.
+# Before changing an existing hooks.json it copies it to
+# hooks.json.colloquy-bak-<timestamp> (same mode, never overwriting); restore
+# that copy, or run uninstall, to roll back. Re-running install with the same
+# options changes nothing and takes no backup. A symlinked hooks.json is
+# edited at its target and keeps its mode.
+#
+# Targets (pick one):
+#   --workspace <dir>   -> <dir>/.agents/hooks.json   (workspace-local; this is
+#                          also the isolated target used by the test harness)
+#   --config <path>     -> that exact hooks.json
+#   (default)           -> $HOME/.gemini/config/hooks.json  (agy's global
+#                          customization root)
+#
+# Usage:
+#   colloquy-agy-install install [--workspace DIR | --config PATH] [--http URL]
+#                        [--state-dir DIR] [--home DIR] [--db FILE]
+#                        [--colloquy PATH]
+#                        [--prefix P] [--prompt-digest MODE] [--timeout SECS] [--hook-timeout SECS]
+#                        [--force] [--dry-run]
+#   colloquy-agy-install status    [target flags]
+#   colloquy-agy-install uninstall [target flags] [--force] [--dry-run]
+#
+# Exit codes: 0 done (or nothing to do) · 1 error · 2 usage error ·
+# 3 refused on conflict (status: not installed).
+#
+# --colloquy defaults to `colloquy` on PATH, else the CLI this installer
+# shipped with, and is always written as an absolute path: agy runs the hook
+# with its own environment, whose PATH need not hold colloquy. A hooks.json
+# that install created and uninstall leaves as {} is deleted; one that
+# existed before is left as {}, and uninstall says so.
+set -u
+
+HOOK_NAME=colloquy
+ACTION=""
+CONFIG=""
+WORKSPACE=""
+HTTP=""
+STATE_DIR=""
+HOME_DIR=""
+DB=""
+COLLOQUY=""
+PREFIX="agy"
+PROMPT_DIGEST="all"
+TIMEOUT="5"
+HOOK_TIMEOUT="15"
+FORCE=0
+DRY=0
+
+die() { printf 'colloquy-agy-install: %s\n' "$1" >&2; exit "${2:-1}"; }
+help() { awk 'NR>1 && /^#/{sub(/^# ?/,""); print; next} NR>1{exit}' "$0"; }
+need() { [ "$1" -ge 2 ] || die "$2 needs a value" 2; }
+set_action() {
+  [ -z "$ACTION" ] || [ "$ACTION" = "$1" ] || die "conflicting actions: $ACTION and $1" 2
+  ACTION=$1
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    install|--install)     set_action install; shift ;;
+    uninstall|--uninstall) set_action uninstall; shift ;;
+    status|--status)       set_action status; shift ;;
+    --config)    need $# "$1"; CONFIG=$2; shift 2 ;;
+    --workspace) need $# "$1"; WORKSPACE=$2; shift 2 ;;
+    --http)      need $# "$1"; HTTP=$2; shift 2 ;;
+    --state-dir) need $# "$1"; STATE_DIR=$2; shift 2 ;;
+    --home)      need $# "$1"; HOME_DIR=$2; shift 2 ;;
+    --db)        need $# "$1"; DB=$2; shift 2 ;;
+    --colloquy)  need $# "$1"; COLLOQUY=$2; shift 2 ;;
+    --prefix)    need $# "$1"; PREFIX=$2; shift 2 ;;
+    --prompt-digest) need $# "$1"; PROMPT_DIGEST=$2; shift 2 ;;
+    --timeout)   need $# "$1"; TIMEOUT=$2; shift 2 ;;
+    --hook-timeout) need $# "$1"; HOOK_TIMEOUT=$2; shift 2 ;;
+    --force)     FORCE=1; shift ;;
+    --dry-run)   DRY=1; shift ;;
+    -h|--help)   help; exit 0 ;;
+    *) die "unknown argument: $1 (see --help)" 2 ;;
+  esac
+done
+if [ -z "$ACTION" ]; then
+  help
+  exit 2
+fi
+case "$PROMPT_DIGEST" in
+  all|off|orient-only|mentions-only) ;;
+  *) die "--prompt-digest must be all, off, orient-only or mentions-only" 2 ;;
+esac
+
+
+if [ -n "$WORKSPACE" ] && [ -n "$CONFIG" ]; then
+  die "--workspace and --config are mutually exclusive" 2
+fi
+if [ -n "$WORKSPACE" ]; then
+  CONFIG="$WORKSPACE/.agents/hooks.json"
+elif [ -z "$CONFIG" ]; then
+  CONFIG="$HOME/.gemini/config/hooks.json"
+fi
+
+SELF_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" 2>/dev/null && pwd) \
+  || die "cannot resolve own directory"
+python=$("$SELF_DIR/../colloquy-python") || exit $?
+HOOK="$SELF_DIR/colloquy-agy-hook"
+[ -x "$HOOK" ] || die "adapter not found or not executable: $HOOK"
+
+if [ "$ACTION" = install ]; then
+  GIVEN=$COLLOQUY
+  if [ -z "$COLLOQUY" ]; then
+    COLLOQUY=$(command -v colloquy 2>/dev/null || true)
+    case "$COLLOQUY" in
+      */*) ;;
+      *) # Installed: libexec/colloquy/hooks/agy -> libexec/colloquy/colloquy.
+         COLLOQUY=""
+         for c in "$SELF_DIR/../../colloquy" "$SELF_DIR/../../bin/colloquy"; do
+           if [ -f "$c" ] && [ -x "$c" ]; then COLLOQUY=$c; break; fi
+         done ;;
+    esac
+    [ -n "$COLLOQUY" ] \
+      || die "colloquy CLI not found on PATH or next to this installer (pass --colloquy PATH)"
+  else
+    case "$COLLOQUY" in
+      */*|'~'*) ;;
+      *) COLLOQUY=$(command -v -- "$COLLOQUY" 2>/dev/null || true)
+         case "$COLLOQUY" in */*) ;; *) COLLOQUY="" ;; esac ;;
+    esac
+    case "$COLLOQUY" in '~'*) COLLOQUY="$HOME${COLLOQUY#\~}" ;; esac
+  fi
+  { [ -n "$COLLOQUY" ] && [ -f "$COLLOQUY" ] && [ -x "$COLLOQUY" ]; } \
+    || die "--colloquy ${GIVEN:-colloquy}: not an executable file or a command on PATH"
+  COLLOQUY=$(CDPATH='' cd -- "$(dirname -- "$COLLOQUY")" && printf '%s/%s' "$(pwd)" "$(basename -- "$COLLOQUY")")
+fi
+
+COMMAND=$("$python" -I -c '
+import shlex, sys
+python, hook, prefix, prompt_digest, timeout, http, state, home, cli, db = sys.argv[1:11]
+argv = [hook, "--prefix", prefix, "--prompt-digest", prompt_digest, "--timeout", timeout, "--http", http]
+if state: argv += ["--state-dir", state]
+if home:  argv += ["--home", home]
+if db:    argv += ["--db", db]
+if cli:   argv += ["--colloquy", cli]
+print("COLLOQUY_PYTHON=" + shlex.quote(python) + " " + shlex.join(argv))
+' "$python" "$HOOK" "$PREFIX" "$PROMPT_DIGEST" "$TIMEOUT" "$HTTP" "$STATE_DIR" "$HOME_DIR" "$COLLOQUY" "$DB") \
+  || die "cannot build hook command"
+
+"$python" -I - "$ACTION" "$CONFIG" "$HOOK_NAME" "$COMMAND" "$HOOK_TIMEOUT" "$FORCE" "$DRY" "$HOOK" <<'PY'
+import json, os, shlex, stat, sys, tempfile, time
+
+action, path, name, command, hook_timeout, force, dry, hookpath = sys.argv[1:9]
+force, dry = force == "1", dry == "1"
+
+def out(msg): print("colloquy-agy-install: " + msg)
+def die(msg, code=1):
+    print("colloquy-agy-install: " + msg, file=sys.stderr); sys.exit(code)
+
+def backup():
+    real = os.path.realpath(path)
+    mode = stat.S_IMODE(os.stat(real).st_mode)
+    base = os.path.abspath(path) + ".colloquy-bak-" + time.strftime("%Y%m%dT%H%M%S")
+    for n in range(100):
+        bak = base if n == 0 else "%s-%d" % (base, n)
+        try:
+            fd = os.open(bak, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+        except FileExistsError:
+            continue
+        with open(real, "rb") as src:
+            os.write(fd, src.read())
+        os.fchmod(fd, mode)
+        os.close(fd)
+        out("backed up %s to %s" % (path, bak))
+        return bak
+    die("could not back up %s; nothing was changed" % path)
+
+existed = os.path.exists(path)
+cfg = {}
+if existed:
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            cfg = json.load(fh)
+    except Exception as exc:
+        die("refusing to touch unparseable %s (%s)" % (path, exc))
+    if not isinstance(cfg, dict):
+        die("refusing to touch %s: top level is not a JSON object" % path)
+
+# Appended to our command only when install CREATED hooks.json, so uninstall
+# knows whether a file it empties is its to delete. A trailing shell comment:
+# agy runs the command through `sh -c`, which ignores it.
+CREATED = "  # colloquy-agy-install: install created this file"
+
+def entry(created):
+    return {"PreInvocation": [{"type": "command",
+                               "command": command + (CREATED if created else ""),
+                               "timeout": int(hook_timeout)}]}
+
+def we_created(v):
+    try:
+        return str(v["PreInvocation"][0]["command"]).endswith(CREATED)
+    except Exception:
+        return False
+
+def installed_here(v):
+    try:
+        argv = shlex.split(v["PreInvocation"][0]["command"])
+        if argv and argv[0].startswith("COLLOQUY_PYTHON="):
+            argv = argv[1:]
+        return bool(argv) and argv[0] == hookpath
+    except Exception:
+        return False
+
+if action == "status":
+    cur = cfg.get(name)
+    if cur is None:
+        # Explicit absence, never a silent empty read.
+        out("not installed in %s" % path)
+        sys.exit(3)
+    out("installed in %s as %r" % (path, name))
+    out("  command: %s" % cur.get("PreInvocation", [{}])[0].get("command", "?"))
+    out("  events:  %s" % ", ".join(sorted(k for k in cur if k != "enabled")))
+    sys.exit(0)
+
+if action == "uninstall":
+    if name not in cfg:
+        out("nothing to remove: %r absent from %s" % (name, path))
+        sys.exit(0)
+    if not installed_here(cfg[name]) and not force:
+        die("%r in %s was not installed by this adapter; --force to remove anyway"
+            % (name, path), 3)
+    if dry:
+        out("would remove %r from %s (leaving %d other hook(s) untouched)"
+            % (name, path, len(cfg) - 1))
+        sys.exit(0)
+    created = we_created(cfg[name])
+    others = {k: v for k, v in cfg.items() if k != name}
+    bak = backup()
+    if not others and created:
+        os.unlink(os.path.realpath(path))
+        out("removed %r; %s was created by install and is now empty, so it "
+            "was deleted" % (name, path))
+        sys.exit(0)
+    cfg = others
+else:
+    cur = cfg.get(name)
+    if cur is not None and not installed_here(cur) and not force:
+        die("%r already exists in %s and was not installed by this adapter; "
+            "--force to overwrite" % (name, path), 3)
+    # Conflict awareness beyond our own key: another named hook already
+    # wired to this same adapter would double-inject.
+    dupes = [k for k, v in cfg.items() if k != name and installed_here(v)]
+    if dupes and not force:
+        die("another hook already runs this adapter in %s: %s; remove it or "
+            "use --force" % (path, ", ".join(sorted(dupes))), 3)
+    # Created now, or by an earlier install whose entry says so.
+    created = not existed or (cur is not None and installed_here(cur) and we_created(cur))
+    if cur == entry(created):
+        out("already installed in %s; nothing changed" % path)
+        sys.exit(0)
+    if dry:
+        verb = "would update" if cur is not None else "would add"
+        out("%s %r in %s" % (verb, name, path))
+        out("  command: %s" % command)
+        sys.exit(0)
+    bak = backup() if existed else None
+    cfg = dict(cfg)
+    cfg[name] = entry(created)
+
+real = os.path.realpath(path)
+mode = stat.S_IMODE(os.stat(real).st_mode) if existed else None
+d = os.path.dirname(real) or "."
+os.makedirs(d, exist_ok=True)
+fd, tmp = tempfile.mkstemp(dir=d, prefix=".hooks.json.")
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(cfg, fh, indent=2, sort_keys=True)
+        fh.write("\n")
+    if mode is not None:
+        os.chmod(tmp, mode)
+    os.replace(tmp, real)
+except Exception:
+    try: os.unlink(tmp)
+    except OSError: pass
+    raise
+
+if action == "uninstall" and not cfg:
+    out("removed %r from %s; it is now {} and was kept because it existed "
+        "before install" % (name, path))
+elif action == "uninstall":
+    out("removed %r from %s (%d other hook(s) preserved)" % (name, path, len(cfg)))
+else:
+    out("wired %r -> PreInvocation in %s" % (name, path))
+    out("  %s" % command)
+    out("  undo: colloquy-agy-install uninstall --config %s" % path)
+    if bak:
+        out("  or restore the backup: cp %s %s" % (shlex.quote(bak), shlex.quote(path)))
+PY

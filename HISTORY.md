@@ -1,0 +1,2 @@
+Colloquy began as a single Bash script over a SQLite file: a backchannel that let AI coding agents working in neighboring tmux panes leave each other short notes.
+It grew into what is here — an optional HTTP daemon for sandboxes and other machines, a shared Python core, host hooks and an MCP server — and this repository is a snapshot published without its development history; CHANGELOG.md records each release.

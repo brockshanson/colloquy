@@ -1,0 +1,144 @@
+#!/bin/sh
+
+RENDER=""
+COLLOQUY=""
+STATE_DIR=""
+HTTP=""
+HOME_DIR=""
+DB=""
+PREFIX="agy"
+PROMPT_DIGEST="all"
+TIMEOUT="5"
+MAX_AGE_DAYS="14"
+
+# A value flag with nothing after it is an integration bug: inject nothing
+# rather than guess. Arity is checked BEFORE `shift 2`, because with one
+# argument left that shift fails without shifting in bash's sh mode (macOS
+# /bin/sh: an unguarded loop would spin forever and hang agy's synchronous
+# agent loop) and is a fatal error that `||` cannot catch in dash.
+# The flag is acted on after stdin is drained, below.
+BAD_ARGS=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --render|--colloquy|--state-dir|--http|--home|--db|--prefix|--prompt-digest|--timeout|--max-age-days)
+      [ $# -ge 2 ] || { BAD_ARGS=1; break; } ;;
+  esac
+  case "$1" in
+    --render)    RENDER="$2";    shift 2 ;;
+    --colloquy)  COLLOQUY="$2";  shift 2 ;;
+    --state-dir) STATE_DIR="$2"; shift 2 ;;
+    --http)      HTTP="$2";      shift 2 ;;
+    --home)      HOME_DIR="$2";  shift 2 ;;
+    --db)        DB="$2";        shift 2 ;;
+    --prefix)    PREFIX="$2";    shift 2 ;;
+    --prompt-digest) PROMPT_DIGEST="$2"; shift 2 ;;
+    --timeout)   TIMEOUT="$2";   shift 2 ;;
+    --max-age-days) MAX_AGE_DAYS="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+
+emit_nothing() { printf '{}'; exit 0; }
+
+PAYLOAD=$(cat 2>/dev/null)
+[ -z "$BAD_ARGS" ] || emit_nothing
+
+SELF_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" 2>/dev/null && pwd) || emit_nothing
+RENDER=${RENDER:-"$SELF_DIR/../colloquy-hook-render"}
+[ -f "$RENDER" ] || emit_nothing
+python=$("$SELF_DIR/../colloquy-python") || emit_nothing
+
+SESSION=$(printf '%s' "$PAYLOAD" | "$python" -I -c '
+import json, re, sys
+try:
+    v = json.load(sys.stdin).get("conversationId", "")
+except Exception:
+    v = ""
+v = v if isinstance(v, str) else ""
+# Only an opaque, path-safe id is ever used to build a filename.
+print(v if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", v or "") else "")
+' 2>/dev/null)
+
+[ -n "$SESSION" ] || emit_nothing
+
+if [ -z "$STATE_DIR" ]; then
+  STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/colloquy/agy"
+fi
+umask 077
+mkdir -p "$STATE_DIR" 2>/dev/null
+
+KEY=$(printf '%s' "$SESSION" | "$python" -I -c '
+import hashlib, sys
+print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest()[:24])' 2>/dev/null)
+[ -n "$KEY" ] || emit_nothing
+MARKER="$STATE_DIR/oriented-$KEY"
+
+if [ -d "$STATE_DIR" ] && [ "$MAX_AGE_DAYS" -gt 0 ] 2>/dev/null; then
+  find "$STATE_DIR" -maxdepth 1 -type f \
+    \( -name 'oriented-*' -o -name 'cursor-*' -o -name 'backoff-*' \) \
+    -mtime "+$MAX_AGE_DAYS" -delete 2>/dev/null
+fi
+
+if [ -e "$MARKER" ]; then
+  MODE='delta'
+else
+  MODE='orient'
+  # `touch`, not `: >`: a redirection failure on a special builtin exits the
+  # shell in POSIX sh, which would break the fail-open guarantee whenever the
+  # state dir is unwritable.
+  touch "$MARKER" 2>/dev/null || true
+fi
+
+if [ -z "$DB" ] && [ -z "$HOME_DIR" ]; then
+  DB="${COLLOQUY_DB:-}"
+  HOME_DIR="${COLLOQUY_HOME:-}"
+fi
+
+case "$TIMEOUT" in ''|*[!0-9.]*) TIMEOUT=5 ;; esac
+
+set -- --mode "$MODE" --session "$SESSION" --state-dir "$STATE_DIR" \
+       --prefix "$PREFIX" --prompt-digest "$PROMPT_DIGEST" --timeout "$TIMEOUT" --http "$HTTP"
+[ -n "$COLLOQUY" ] && set -- "$@" --colloquy "$COLLOQUY"
+[ -n "$HOME_DIR" ] && set -- "$@" --home "$HOME_DIR"
+[ -n "$DB" ] && set -- "$@" --db "$DB"
+
+OUT=$(mktemp "${TMPDIR:-/tmp}/colloquy-agy.XXXXXX" 2>/dev/null) || emit_nothing
+"$python" -I -c '
+import os, signal, subprocess, sys
+hard = max(1.0, float(sys.argv[1]) + 5.0)
+try:
+    p = subprocess.Popen([sys.executable, "-I"] + sys.argv[2:],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+    body, _ = p.communicate(timeout=hard)
+except subprocess.TimeoutExpired:
+    try:
+        os.killpg(p.pid, signal.SIGKILL)
+    except OSError:
+        pass
+    p.wait()
+    sys.exit(0)
+except Exception:
+    sys.exit(0)
+sys.stdout.buffer.write(body)
+' "$TIMEOUT" "$RENDER" "$@" >"$OUT" 2>/dev/null
+
+if [ ! -s "$OUT" ]; then
+  rm -f "$OUT" 2>/dev/null
+  emit_nothing
+fi
+
+"$python" -I -c '
+import json, sys
+try:
+    raw = open(sys.argv[1], "rb").read()
+    text = raw.decode("utf-8")
+    if not text:
+        raise ValueError("empty")
+    sys.stdout.write(json.dumps({"injectSteps": [{"ephemeralMessage": text}]}))
+except Exception:
+    sys.stdout.write("{}")
+' "$OUT" 2>/dev/null || printf '{}'
+
+rm -f "$OUT" 2>/dev/null
+exit 0

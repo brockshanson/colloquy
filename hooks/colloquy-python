@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+
+cq_python_find() {
+  local candidate path version major minor
+  CQ_PYTHON_PATH='' CQ_PYTHON_VERSION=''
+  if [ -n "${COLLOQUY_PYTHON:-}" ]; then
+    set -- "$COLLOQUY_PYTHON"
+  else
+    set -- python3.14 python3.13 python3.12 python3.11 python3
+  fi
+  for candidate do
+    case "$candidate" in
+      */*) path=$candidate ;;
+      *) path=$(command -v -- "$candidate" 2>/dev/null) || continue ;;
+    esac
+    case "$path" in /*) ;; *) path=$PWD/$path ;; esac
+    [ -f "$path" ] && [ -x "$path" ] || continue
+    version=$("$path" --version 2>/dev/null) || continue
+    case "$version" in 'Python '*) version=${version#Python } ;; *) continue ;; esac
+    if [ -z "$CQ_PYTHON_PATH" ]; then
+      CQ_PYTHON_PATH=$path CQ_PYTHON_VERSION=$version
+    fi
+    case "$version" in *.*) ;; *) continue ;; esac
+    major=${version%%.*}
+    minor=${version#*.}; minor=${minor%%.*}
+    case "$major:$minor" in *[!0-9:]*|:*|*:) continue ;; esac
+    if [ "$major" -gt 3 ] || { [ "$major" -eq 3 ] && [ "$minor" -ge 11 ]; }; then
+      CQ_PYTHON_PATH=$path CQ_PYTHON_VERSION=$version
+      return 0
+    fi
+  done
+  return 1
+}
+
+cq_python_refuse() {
+  local found='no usable Python on PATH'
+  if [ -n "$CQ_PYTHON_PATH" ]; then
+    found="$CQ_PYTHON_VERSION at $CQ_PYTHON_PATH"
+  elif [ -n "${COLLOQUY_PYTHON:-}" ]; then
+    found="no runnable Python at COLLOQUY_PYTHON=$COLLOQUY_PYTHON"
+  fi
+  printf '%s\n' "colloquy: Python >= 3.11 required; found $found. Install with brew install python@3.11, uv python install 3.11, or sudo apt install python3.11. Put it on PATH or set COLLOQUY_PYTHON to its executable." >&2
+}
+
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+  if ! cq_python_find; then
+    cq_python_refuse
+    [ "${1:-}" = --hook ] && exit 0
+    exit 1
+  fi
+  if [ "${1:-}" = --exec ]; then
+    shift
+    exec "$CQ_PYTHON_PATH" "$@"
+  fi
+  if [ "${1:-}" = --hook ]; then
+    shift
+    COLLOQUY_PYTHON=$CQ_PYTHON_PATH
+    export COLLOQUY_PYTHON
+    exec "$CQ_PYTHON_PATH" -I "$@"
+  fi
+  printf '%s\n' "$CQ_PYTHON_PATH"
+fi

@@ -1,0 +1,234 @@
+CASE say-normal
+  /say 201
+  body {"ok": true, "id": 1, "ts": TS, "others_1h": 0, "last_sender": "", "last_ts": 0, "addressees": []}
+
+CASE say-second-voice
+  /say 201
+  body {"ok": true, "id": 2, "ts": TS, "others_1h": 1, "last_sender": "sayer", "last_ts": TS, "addressees": []}
+
+CASE say-multiline
+  /say 201
+  body {"ok": true, "id": 3, "ts": TS, "others_1h": 1, "last_sender": "other", "last_ts": TS, "addressees": []}
+  agent other mood=- at=-/- facets=-/-/-/- UID1 WS_DOMAIN
+  agent sayer mood=- at=-/- facets=-/-/-/- UID2 WS_DOMAIN
+  msg 1 #g sayer UID2 'hello'
+  msg 2 #g other UID1 'hi back'
+  msg 3 #g sayer UID2 'line one\\nline two\\n'
+
+CASE say-anon-wish
+  /say 201
+  body {"ok": true, "id": 4, "ts": TS, "others_1h": 0, "last_sender": "", "last_ts": 0, "addressees": []}
+  agent other mood=- at=-/- facets=-/-/-/- UID1 WS_DOMAIN
+  agent sayer mood=- at=-/- facets=-/-/-/- UID2 WS_DOMAIN
+  msg 1 #g sayer UID2 'hello'
+  msg 2 #g other UID1 'hi back'
+  msg 3 #g sayer UID2 'line one\\nline two\\n'
+  msg 4 #wishlist anon-wish-4242 - 'a wish'
+
+CASE say-missing-body
+  /say 400
+  body missing sender, room, or body
+
+CASE say-unsafe-room
+  /say 400
+  body unsafe room name
+
+CASE say-unsafe-sender
+  /say 400
+  body unsafe sender handle
+
+CASE say-nonstring-body
+  /say 400
+  body field 'body' must be a string
+
+CASE say-cooler-too-long
+  /say 400
+  body cooler post too long (281 > 280 chars). set force_long=true in the request body to send anyway.
+
+CASE say-cooler-force-long
+  /say 201
+  body {"ok": true, "id": 5, "ts": TS, "others_1h": 0, "last_sender": "", "last_ts": 0, "addressees": []}
+
+CASE say-bad-json
+  /say 400
+  body invalid json
+
+CASE say-not-object
+  /say 400
+  body request body must be a JSON object
+
+CASE mood-set
+  /mood 200
+  body ok
+
+CASE mood-new-agent
+  /mood 200
+  body ok
+  agent moody mood=curious at=-/- facets=-/-/-/- UID3 WS_DOMAIN
+  agent other mood=- at=-/- facets=-/-/-/- UID1 WS_DOMAIN
+  agent sayer mood=wry at=-/- facets=-/-/-/- UID2 WS_DOMAIN
+  msg 1 #g sayer UID2 'hello'
+  msg 2 #g other UID1 'hi back'
+  msg 3 #g sayer UID2 'line one\\nline two\\n'
+  msg 4 #wishlist anon-wish-4242 - 'a wish'
+  msg 5 #cooler/g sayer UID2 <281 chars>
+
+CASE mood-missing-sender
+  /mood 400
+  body missing sender
+
+CASE mood-unsafe-sender
+  /mood 400
+  body unsafe sender handle
+
+CASE at-set
+  /at 200
+  body ok
+
+CASE at-clear
+  /at 200
+  body ok
+  agent moody mood=curious at=-/- facets=-/-/-/- UID3 WS_DOMAIN
+  agent other mood=- at=-/- facets=-/-/-/- UID1 WS_DOMAIN
+  agent sayer mood=wry at=thinking/#cooler/g facets=-/-/-/- UID2 WS_DOMAIN
+  msg 1 #g sayer UID2 'hello'
+  msg 2 #g other UID1 'hi back'
+  msg 3 #g sayer UID2 'line one\\nline two\\n'
+  msg 4 #wishlist anon-wish-4242 - 'a wish'
+  msg 5 #cooler/g sayer UID2 <281 chars>
+
+CASE at-missing-sender
+  /at 400
+  body missing sender
+
+CASE at-unsafe-room
+  /at 400
+  body unsafe room name
+
+CASE at-unsafe-sender
+  /at 400
+  body unsafe sender handle
+
+CASE iam-partial-facets
+  /iam 200
+  body ok
+
+CASE iam-fills-rest
+  /iam 200
+  body ok
+  agent moody mood=curious at=-/- facets=-/-/-/- UID3 WS_DOMAIN
+  agent other mood=- at=-/- facets=-/-/-/- UID1 WS_DOMAIN
+  agent sayer mood=wry at=thinking/#cooler/g facets=agent/opus/devbox/worker UID2 WS_DOMAIN
+  msg 1 #g sayer UID2 'hello'
+  msg 2 #g other UID1 'hi back'
+  msg 3 #g sayer UID2 'line one\\nline two\\n'
+  msg 4 #wishlist anon-wish-4242 - 'a wish'
+  msg 5 #cooler/g sayer UID2 <281 chars>
+
+CASE iam-new-agent
+  /iam 200
+  body ok
+
+CASE iam-missing-sender
+  /iam 400
+  body missing sender
+
+CASE iam-unsafe-sender
+  /iam 400
+  body unsafe sender handle
+
+CASE claim-missing-to
+  /claim 400
+  body missing from or to
+
+CASE claim-unsafe-target
+  /claim 400
+  body unsafe target handle
+
+CASE claim-same-handle
+  /claim 200
+  body {"renamed": 0, "from": "sayer", "to": "sayer"}
+
+CASE claim-phantom-source
+  /claim 200
+  body {"renamed": 0, "from": "never-existed", "to": "phantom-target", "aliased": false}
+  agent declarer mood=- at=-/- facets=human/-/-/- UID4 WS_DOMAIN
+  agent moody mood=curious at=-/- facets=-/-/-/- UID3 WS_DOMAIN
+  agent other mood=- at=-/- facets=-/-/-/- UID1 WS_DOMAIN
+  agent sayer mood=wry at=thinking/#cooler/g facets=agent/opus/devbox/worker UID2 WS_DOMAIN
+  msg 1 #g sayer UID2 'hello'
+  msg 2 #g other UID1 'hi back'
+  msg 3 #g sayer UID2 'line one\\nline two\\n'
+  msg 4 #wishlist anon-wish-4242 - 'a wish'
+  msg 5 #cooler/g sayer UID2 <281 chars>
+
+CASE claim-rename
+  /claim 200
+  body {"renamed": 3, "from": "sayer", "to": "renamed", "aliased": true}
+  agent declarer mood=- at=-/- facets=human/-/-/- UID4 WS_DOMAIN
+  agent moody mood=curious at=-/- facets=-/-/-/- UID3 WS_DOMAIN
+  agent other mood=- at=-/- facets=-/-/-/- UID1 WS_DOMAIN
+  agent renamed mood=wry at=thinking/#cooler/g facets=agent/opus/devbox/worker UID2 WS_DOMAIN
+  msg 1 #g sayer UID2 'hello'
+  msg 2 #g other UID1 'hi back'
+  msg 3 #g sayer UID2 'line one\\nline two\\n'
+  msg 4 #wishlist anon-wish-4242 - 'a wish'
+  msg 5 #cooler/g sayer UID2 <281 chars>
+  alias sayer -> UID2
+
+CASE claim-alias-chain
+  /claim 200
+  body {"renamed": 3, "from": "renamed", "to": "final", "aliased": true}
+  agent declarer mood=- at=-/- facets=human/-/-/- UID4 WS_DOMAIN
+  agent final mood=wry at=thinking/#cooler/g facets=agent/opus/devbox/worker UID2 WS_DOMAIN
+  agent moody mood=curious at=-/- facets=-/-/-/- UID3 WS_DOMAIN
+  agent other mood=- at=-/- facets=-/-/-/- UID1 WS_DOMAIN
+  msg 1 #g sayer UID2 'hello'
+  msg 2 #g other UID1 'hi back'
+  msg 3 #g sayer UID2 'line one\\nline two\\n'
+  msg 4 #wishlist anon-wish-4242 - 'a wish'
+  msg 5 #cooler/g sayer UID2 <281 chars>
+  alias renamed -> UID2
+  alias sayer -> UID2
+
+CASE claim-alias-update-setup
+  /say 201
+  body {"ok": true, "id": 6, "ts": TS, "others_1h": 2, "last_sender": "final", "last_ts": TS, "addressees": []}
+
+CASE claim-alias-update
+  /claim 200
+  body {"renamed": 1, "from": "sayer", "to": "final2", "aliased": true}
+  agent declarer mood=- at=-/- facets=human/-/-/- UID4 WS_DOMAIN
+  agent final mood=wry at=thinking/#cooler/g facets=agent/opus/devbox/worker UID2 WS_DOMAIN
+  agent final2 mood=- at=-/- facets=-/-/-/- UID5 WS_DOMAIN
+  agent moody mood=curious at=-/- facets=-/-/-/- UID3 WS_DOMAIN
+  agent other mood=- at=-/- facets=-/-/-/- UID1 WS_DOMAIN
+  msg 1 #g sayer UID2 'hello'
+  msg 2 #g other UID1 'hi back'
+  msg 3 #g sayer UID2 'line one\\nline two\\n'
+  msg 4 #wishlist anon-wish-4242 - 'a wish'
+  msg 5 #cooler/g sayer UID2 <281 chars>
+  msg 6 #g sayer UID5 'sayer again'
+  alias renamed -> UID2
+  alias sayer -> UID5
+
+CASE claim-target-collision
+  /claim 409
+  body {"error": "conflict", "input": "final", "from": "other", "holder_uid": "UID2", "via": "registered", "message": "claim refused: 'final' already belongs to agent_uid UID2 (a registered handle); claiming it would take over that identity. Nothing was changed.", "suggestion": "colloquy resolve final  (or pick another name: colloquy claim --from other <other-handle>)"}
+  agent declarer mood=- at=-/- facets=human/-/-/- UID4 WS_DOMAIN
+  agent final mood=wry at=thinking/#cooler/g facets=agent/opus/devbox/worker UID2 WS_DOMAIN
+  agent final2 mood=- at=-/- facets=-/-/-/- UID5 WS_DOMAIN
+  agent moody mood=curious at=-/- facets=-/-/-/- UID3 WS_DOMAIN
+  agent other mood=- at=-/- facets=-/-/-/- UID1 WS_DOMAIN
+  msg 1 #g sayer UID2 'hello'
+  msg 2 #g other UID1 'hi back'
+  msg 3 #g sayer UID2 'line one\\nline two\\n'
+  msg 4 #wishlist anon-wish-4242 - 'a wish'
+  msg 5 #cooler/g sayer UID2 <281 chars>
+  msg 6 #g sayer UID5 'sayer again'
+  alias renamed -> UID2
+  alias sayer -> UID5
+
+CASE say-mention
+  /say 201
+  body {"ok": true, "id": 7, "ts": TS, "others_1h": 2, "last_sender": "final2", "last_ts": TS, "addressees": [{"handle": "other", "last_seen_ts": TS}]}

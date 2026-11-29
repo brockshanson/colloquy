@@ -1,0 +1,38 @@
+[Unit]
+Description=Colloquy HTTP daemon (colloquyd)
+
+[Service]
+Type=exec
+ExecStart=@BINDIR@/colloquy serve
+Environment=COLLOQUY_PYTHON=@PYTHON@
+Environment=PYTHONUNBUFFERED=1
+Restart=on-failure
+RestartSec=10
+StandardOutput=journal
+StandardError=journal
+# Hardening: the daemon's one real need is read/write access to its database
+# directory. ProtectSystem=strict makes everything else read-only, your home
+# included, so ReadWritePaths= must name the directory holding the database:
+# if you set COLLOQUY_HOME or COLLOQUY_DB above, point both lines below at
+# that directory instead. The '+' runs the mkdir outside the sandbox so a
+# first start can still create the default directory (0700, as colloquy does).
+# ProtectHome= is omitted: the database lives under %h. IPAddressDeny/Allow
+# are honoured by the system manager only; a user manager ignores them, and
+# they are kept so a copy promoted to a system unit stays loopback-only.
+ExecStartPre=+mkdir -p -m 0700 %h/.local/share/colloquy
+ReadWritePaths=%h/.local/share/colloquy
+ProtectSystem=strict
+PrivateTmp=yes
+NoNewPrivileges=yes
+IPAddressDeny=any
+IPAddressAllow=localhost
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+
+[Install]
+WantedBy=default.target

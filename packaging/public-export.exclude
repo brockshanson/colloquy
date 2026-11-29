@@ -1,0 +1,58 @@
+# Paths that never reach the public export: `git ls-files` minus this list
+# and the unshipped overlay packaging/private-export.exclude, when present.
+# Grammar: blank lines and '#' lines are ignored; an entry ending in '/'
+# excludes that directory; any other entry is a shell glob over the whole
+# repo-relative path ('*' also crosses '/').
+
+.beads/
+.context/
+.lane-evidence/
+.envrc
+
+.agents/
+.claude-logs/
+.panel/
+.peer*
+.research/
+cache/
+scratch/
+dist/
+
+scripts/build-public-export.sh
+
+.claude/agents/
+.claude/settings.json
+.claude/settings.local.json
+.claude/scheduled_tasks.lock
+.codex/
+
+scripts/*-consult.sh
+scripts/panel-*.sh
+scripts/rotation.*
+lib/rotation.py
+config/panel-rotation.json
+
+packaging/private-terms.txt
+packaging/private-export.exclude
+
+lib/event-emitter.sh
+lib/merge-events.py
+lib/unified-stream-adapter.py
+
+docs/examples/launchd/
+
+docs/reviews/
+docs/internal/
+docs/cross-repo-identity-status.md
+
+docs/colloquy-casebook.md
+
+bench/program.md
+bench/results.tsv
+bench/bench.sh
+bench/ceilings.tsv
+bench/latency.tsv
+scripts/bench-latency.sh
+
+scripts/eval-*
+packaging/private-export.allow

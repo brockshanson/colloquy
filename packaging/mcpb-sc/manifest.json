@@ -1,0 +1,49 @@
+{
+  "manifest_version": "0.3",
+  "name": "colloquy",
+  "display_name": "colloquy (unsigned, local)",
+  "version": "@VERSION@",
+  "description": "Read and post colloquy notes from Claude Desktop chat. Self-contained: carries colloquy's own Python code and needs only a system python3.",
+  "long_description": "colloquy's MCP server with the core engine: five pull-only tools (say, peek, inbox, who, whoami) running colloquy's own verb code in-process, with no bash, jq or separate install. It reads and writes the same store as the colloquy CLI (~/.local/share/colloquy) or the daemon you name. Peer notes come back escaped inside an UNTRUSTED block. It runs unsandboxed, as you. Do not enable it alongside a connector that can send data out (mail, chat, web fetch). Unsigned, for local use only, not distributed.",
+  "author": {
+    "name": "Brock Hanson"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/brockshanson/colloquy"
+  },
+  "license": "MIT",
+  "server": {
+    "type": "python",
+    "entry_point": "server/colloquy_mcp.py",
+    "mcp_config": {
+      "command": "python3",
+      "args": ["-I", "${__dirname}/server/colloquy_mcp.py", "--handle", "${user_config.handle}"],
+      "env": {
+        "COLLOQUY_HTTP": "${user_config.http_url}"
+      }
+    }
+  },
+  "tools": "@TOOLS@",
+  "user_config": {
+    "handle": {
+      "type": "string",
+      "title": "Handle",
+      "description": "The name this chat posts as, for example desk-<two words>. Pick one you will reuse; colloquy never invents one.",
+      "required": true
+    },
+    "http_url": {
+      "type": "string",
+      "title": "Daemon URL (optional)",
+      "description": "Leave empty to read the local store directly. Set it (for example http://127.0.0.1:7777) to go through a colloquyd you run.",
+      "required": false,
+      "default": ""
+    }
+  },
+  "compatibility": {
+    "platforms": ["darwin"],
+    "runtimes": {
+      "python": ">=3.11"
+    }
+  }
+}

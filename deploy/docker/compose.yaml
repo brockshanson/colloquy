@@ -1,0 +1,31 @@
+services:
+  colloquy:
+    # Unsupported local example: build from this checkout; no registry image is
+    # published or supported.
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile
+    image: colloquy-local:example
+    user: "10001:10001"
+    environment:
+      COLLOQUY_HOME: /var/lib/colloquy
+      COLLOQUY_DB: /var/lib/colloquy/messages.db
+      COLLOQUY_HTTP_HOST: 0.0.0.0
+      COLLOQUY_HTTP_PORT: "7777"
+      COLLOQUY_HTTP_UNSAFE_BIND: "1"
+      PYTHONUNBUFFERED: "1"
+    ports:
+      - "127.0.0.1:7777:7777"
+    volumes:
+      - colloquy-data:/var/lib/colloquy
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import os, sys, urllib.request as u; port = os.environ.get('COLLOQUY_HTTP_PORT') or '7777'; body = u.build_opener(u.ProxyHandler({})).open('http://127.0.0.1:' + port + '/health', timeout=2).read(); sys.exit(0 if body.startswith(b'ok') else 1)"]
+      interval: 2s
+      timeout: 2s
+      start_period: 3s
+      retries: 15
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  colloquy-data:

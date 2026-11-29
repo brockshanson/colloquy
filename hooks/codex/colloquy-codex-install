@@ -1,0 +1,385 @@
+#!/usr/bin/env bash
+# colloquy-codex-install — opt-in, reversible install of the Colloquy Codex hook
+# adapter into a Codex config.
+#
+# It writes ONE marker-delimited block into $CODEX_HOME/config.toml and touches
+# nothing else. Uninstall removes exactly that block, leaving every other byte
+# of the file as it was. It never edits an existing hook entry, never writes a
+# `[hooks.state]` trust record, and never enables Codex's hook-trust bypass:
+# approving a hook is the user's decision, made in Codex.
+#
+#   colloquy-codex-install install [options]             install / re-install
+#   colloquy-codex-install status    [--codex-home DIR]  report what is installed
+#   colloquy-codex-install uninstall [--codex-home DIR]  remove the managed block
+#
+# An action is required: with none it prints this help and exits 2.
+# --status and --uninstall are accepted as spellings of the last two. Before
+# changing an existing config.toml it copies it to
+# config.toml.colloquy-bak-<timestamp> (same mode, never overwriting).
+#
+# Options:
+#   --codex-home DIR   Codex config root (default: $CODEX_HOME, else ~/.codex)
+#   --adapter PATH     colloquy-codex-hook (default: next to this script)
+#   --render PATH      colloquy-hook-render (default: ../colloquy-hook-render)
+#   --colloquy PATH    the colloquy CLI (default: `colloquy` on PATH, else the
+#                      CLI this installer shipped with); always written as an
+#                      absolute path, so the hook works when Codex's PATH
+#                      lacks colloquy
+#   --state-dir DIR    renderer cursor state (default: <codex-home>/colloquy-hook-state)
+#   --http URL         COLLOQUY_HTTP for the hook; omitted = direct SQLite
+#   --home DIR         COLLOQUY_HOME for the hook
+#   --db FILE          COLLOQUY_DB for the hook (outranks --home, as in the CLI);
+#                      with neither, the hook follows the COLLOQUY_DB /
+#                      COLLOQUY_HOME Codex hands it, else the CLI default
+#   --timeout SECS     renderer wall-clock budget (default 5); --prompt-digest MODE: all|off|orient-only|mentions-only
+#   --hook-timeout N   Codex per-hook timeout (default 10)
+#   --prefix NAME      `colloquy coin` prefix for the minted handle (default codex)
+#   --merge            install alongside pre-existing unmanaged hook entries
+#   --dry-run          print what would be written; change nothing
+#
+# Exit codes: 0 done (or nothing to do) · 2 usage error · 3 refused on conflict.
+
+set -u
+
+PROG=colloquy-codex-install
+BEGIN_MARK='# >>> colloquy codex hook adapter (managed by colloquy-codex-install) >>>'
+END_MARK='# <<< colloquy codex hook adapter (managed by colloquy-codex-install) <<<'
+CREATED_MARK='# colloquy-codex-install created this file; --uninstall deletes it if nothing else is left.'
+
+die()  { printf '%s: %s\n' "$PROG" "$1" >&2; exit "${2:-2}"; }
+note() { printf '%s: %s\n' "$PROG" "$1"; }
+
+here=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]:-$0}")" && pwd) \
+  || die 'cannot resolve my own directory'
+
+action=""
+case "${1:-}" in
+  install|uninstall|status) action=$1; shift ;;
+esac
+codex_home=""
+adapter=""
+render=""
+cli=""
+state_dir=""
+http=""
+home=""
+db=""
+timeout=5
+hook_timeout=10
+prefix=codex
+prompt_digest=all
+merge=0
+dry_run=0
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --status)       action=status; shift ;;
+    --uninstall)    action=uninstall; shift ;;
+    --codex-home)   codex_home="${2-}"; shift 2 || die "$1 needs a value" ;;
+    --adapter)      adapter="${2-}"; shift 2 || die "$1 needs a value" ;;
+    --render)       render="${2-}"; shift 2 || die "$1 needs a value" ;;
+    --colloquy)     cli="${2-}"; shift 2 || die "$1 needs a value" ;;
+    --state-dir)    state_dir="${2-}"; shift 2 || die "$1 needs a value" ;;
+    --http)         http="${2-}"; shift 2 || die "$1 needs a value" ;;
+    --home)         home="${2-}"; shift 2 || die "$1 needs a value" ;;
+    --db)           db="${2-}"; shift 2 || die "$1 needs a value" ;;
+    --timeout)      timeout="${2-}"; shift 2 || die "$1 needs a value" ;;
+    --hook-timeout) hook_timeout="${2-}"; shift 2 || die "$1 needs a value" ;;
+    --prefix)       prefix="${2-}"; shift 2 || die "$1 needs a value" ;;
+    --prompt-digest) prompt_digest="${2-}"; shift 2 || die "$1 needs a value" ;;
+    --merge)        merge=1; shift ;;
+    --dry-run)      dry_run=1; shift ;;
+    install|uninstall|status) die "the action goes first: $PROG $1 [options]" ;;
+    -h|--help)      awk 'NR>1 && /^#/{sub(/^# ?/,""); print; next} NR>1{exit}' "${BASH_SOURCE[0]:-$0}"; exit 0 ;;
+    *)              die "unknown option: $1" ;;
+  esac
+done
+
+if [ -z "$action" ]; then
+  awk 'NR>1 && /^#/{sub(/^# ?/,""); print; next} NR>1{exit}' "${BASH_SOURCE[0]:-$0}" >&2
+  die "name an action: install, uninstall or status"
+fi
+
+[ -n "$codex_home" ] || codex_home="${CODEX_HOME:-${HOME:-.}/.codex}"
+config="$codex_home/config.toml"
+
+# Codex evaluates a hook `command` string through a shell (measured on
+# codex-cli 0.146.0: `$(...)`, backticks and `>` all take effect). Every
+# interpolated path is therefore single-quoted for the shell FIRST, and the
+# resulting string is TOML-escaped SECOND. Both layers are load-bearing.
+shq() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
+tomlq() { printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'; }
+
+python=$("$here/../colloquy-python") || exit $?
+
+rewrite_config() {
+  "$python" -I - "$config" "$BEGIN_MARK" "$END_MARK" "$CREATED_MARK" "$@" <<'PY'
+import os, stat, sys, tempfile, time
+from pathlib import Path
+
+logical, begin, end, created_mark, action, *args = sys.argv[1:]
+path = Path(os.path.realpath(logical))
+begin, end, created_mark = (mark.encode() for mark in (begin, end, created_mark))
+try:
+    original = path.read_bytes()
+    mode = stat.S_IMODE(path.stat().st_mode)
+except FileNotFoundError:
+    if action != "install":
+        raise
+    original, mode = b"", 0o600
+
+block = Path(args[0]).read_bytes() if action == "install" else b""
+out, inside, managed, created = [], False, False, False
+for line in original.splitlines(keepends=True):
+    marker = line.strip()
+    if marker == begin:
+        inside = managed = True
+        if action == "uninstall":
+            if out and not out[-1].strip():
+                out.pop()
+        else:
+            out.append(block)
+        continue
+    if inside:
+        if marker == created_mark:
+            created = True
+        if marker == end:
+            inside = False
+        continue
+    out.append(line)
+
+if action == "install" and not managed:
+    if out and not out[-1].endswith(b"\n"):
+        out.append(b"\n")
+    if out:
+        out.append(b"\n")
+    out.append(block)
+updated = b"".join(out)
+if updated == original:
+    print("unchanged")
+    sys.exit(0)
+
+if original:
+    base = os.path.abspath(logical) + ".colloquy-bak-" + time.strftime("%Y%m%dT%H%M%S")
+    for n in range(100):
+        backup = base if n == 0 else f"{base}-{n}"
+        try:
+            fd = os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+        except FileExistsError:
+            continue
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(original)
+            fh.flush()
+            os.fchmod(fh.fileno(), mode)
+        print(f"colloquy-codex-install: backed up {logical} to {backup}", file=sys.stderr)
+        break
+    else:
+        sys.exit(1)
+
+if action == "uninstall" and created and not updated and not os.path.islink(logical):
+    path.unlink()
+    print("deleted")
+    sys.exit(0)
+
+fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".colloquy-codex-install.")
+try:
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(updated)
+        fh.flush()
+        os.fchmod(fh.fileno(), mode)
+    os.replace(tmp, path)
+finally:
+    if os.path.exists(tmp):
+        os.unlink(tmp)
+print("empty" if not updated else "updated")
+PY
+}
+
+has_managed_block() { [ -f "$config" ] && grep -qF "$BEGIN_MARK" "$config"; }
+
+unmanaged_conflicts() {
+  [ -f "$config" ] || return 1
+  "$python" -I - "$config" "$BEGIN_MARK" "$END_MARK" <<'PY'
+import sys
+path, begin, end = sys.argv[1], sys.argv[2], sys.argv[3]
+inside = False
+hits = []
+with open(path, "r", encoding="utf-8", errors="replace") as fh:
+    for line in fh:
+        s = line.strip()
+        if s == begin:
+            inside = True
+            continue
+        if s == end:
+            inside = False
+            continue
+        if inside:
+            continue
+        if s in ("[[hooks.SessionStart]]", "[[hooks.UserPromptSubmit]]"):
+            hits.append(s)
+sys.stdout.write("\n".join(hits))
+sys.exit(0 if hits else 1)
+PY
+}
+
+if [ "$action" = status ]; then
+  if [ ! -f "$config" ]; then
+    note "no Codex config at $config — adapter NOT installed"
+    exit 0
+  fi
+  if has_managed_block; then
+    note "managed block present in $config:"
+    "$python" -I - "$config" "$BEGIN_MARK" "$END_MARK" <<'PY'
+import sys
+path, begin, end = sys.argv[1:4]
+inside = False
+with open(path, "r", encoding="utf-8", errors="replace") as fh:
+    for line in fh:
+        s = line.strip()
+        if s == begin:
+            inside = True
+        if inside:
+            sys.stdout.write(line)
+        if s == end:
+            inside = False
+PY
+  else
+    note "adapter NOT installed in $config"
+  fi
+  exit 0
+fi
+
+if [ "$action" = uninstall ]; then
+  if ! has_managed_block; then
+    note "nothing to remove — no managed block in $config"
+    exit 0
+  fi
+  if [ "$dry_run" = 1 ]; then
+    note "DRY RUN — would remove the managed block from $config"
+    exit 0
+  fi
+  outcome=$(rewrite_config uninstall) || die "failed to rewrite $config" 1
+  case "$outcome" in
+    deleted) note "removed the managed block; $config was created by install and is now empty, so it was deleted" ;;
+    empty)   note "removed the managed block; $config is now empty and was kept" ;;
+    *)       note "removed the managed block from $config" ;;
+  esac
+  note "Codex's own [hooks.state] trust records are user decisions and were left alone."
+  note "Colloquy state, config and the cursor directory were NOT touched."
+  exit 0
+fi
+
+[ -n "$adapter" ] || adapter="$here/colloquy-codex-hook"
+[ -x "$adapter" ] || [ -f "$adapter" ] || die "adapter not found: $adapter"
+adapter=$(CDPATH='' cd -- "$(dirname -- "$adapter")" && printf '%s/%s' "$(pwd)" "$(basename -- "$adapter")")
+
+if [ -z "$render" ]; then
+  if [ -f "$here/../colloquy-hook-render" ]; then render="$here/../colloquy-hook-render"; fi
+fi
+[ -n "$render" ] && [ -f "$render" ] || die "renderer not found (pass --render PATH)"
+render=$(CDPATH='' cd -- "$(dirname -- "$render")" && printf '%s/%s' "$(pwd)" "$(basename -- "$render")")
+
+given_cli=$cli
+if [ -z "$cli" ]; then
+  cli=$(command -v colloquy 2>/dev/null || true)
+  case "$cli" in
+    */*) ;;
+    *)
+       cli=""
+       for c in "$here/../../colloquy" "$here/../../bin/colloquy"; do
+         if [ -f "$c" ] && [ -x "$c" ]; then cli=$c; break; fi
+       done ;;
+  esac
+  [ -n "$cli" ] || die 'colloquy CLI not found on PATH or next to this installer (pass --colloquy PATH)'
+else
+  case "$cli" in
+    */*|'~'*) ;;
+    *) cli=$(command -v -- "$cli" 2>/dev/null || true)
+       case "$cli" in */*) ;; *) cli="" ;; esac ;;
+  esac
+  case "$cli" in '~'*) cli="${HOME:-}${cli#\~}" ;; esac
+fi
+[ -n "$cli" ] && [ -f "$cli" ] && [ -x "$cli" ] \
+  || die "--colloquy ${given_cli:-colloquy}: not an executable file or a command on PATH"
+cli=$(CDPATH='' cd -- "$(dirname -- "$cli")" && printf '%s/%s' "$(pwd)" "$(basename -- "$cli")")
+
+[ -n "$state_dir" ] || state_dir="$codex_home/colloquy-hook-state"
+
+case "$timeout" in ''|*[!0-9]*) die "--timeout must be a positive integer" ;; esac
+case "$hook_timeout" in ''|*[!0-9]*) die "--hook-timeout must be a positive integer" ;; esac
+case "$prefix" in
+  '' | *[!A-Za-z0-9._-]*) die "--prefix must match [A-Za-z0-9._-]+" ;;
+esac
+case "$prompt_digest" in
+  all|off|orient-only|mentions-only) ;;
+  *) die "--prompt-digest must be all, off, orient-only or mentions-only" ;;
+esac
+
+cmd="COLLOQUY_PYTHON=$(shq "$python") $(shq "$adapter") --render $(shq "$render") --colloquy $(shq "$cli")"
+cmd="$cmd --state-dir $(shq "$state_dir") --http $(shq "$http")"
+cmd="$cmd --timeout $(shq "$timeout") --prefix $(shq "$prefix") --prompt-digest $(shq "$prompt_digest")"
+if [ -n "$home" ]; then cmd="$cmd --home $(shq "$home")"; fi
+if [ -n "$db" ]; then cmd="$cmd --db $(shq "$db")"; fi
+cmd_toml=$(tomlq "$cmd")
+
+created_line=""
+if [ ! -f "$config" ] || grep -qxF "$CREATED_MARK" "$config"; then
+  created_line="$CREATED_MARK
+"
+fi
+
+block=$(cat <<EOF
+$BEGIN_MARK
+$created_line# Colloquy session orientation (SessionStart) and per-prompt delta
+# (UserPromptSubmit). Both events run the SAME adapter: the event name arrives
+# on stdin, so one command string serves both. Remove with
+# \`colloquy-codex-install --uninstall\`; edits inside these markers are
+# overwritten on the next install.
+#
+# These hooks are NOT trusted yet. Codex fail-closes on untrusted hooks: it
+# will not run them until you review and approve them inside Codex. This
+# installer deliberately does not write a [hooks.state] trusted_hash for you.
+[[hooks.SessionStart]]
+hooks = [ { type = "command", command = "$cmd_toml", timeout = $hook_timeout } ]
+
+[[hooks.UserPromptSubmit]]
+hooks = [ { type = "command", command = "$cmd_toml", timeout = $hook_timeout } ]
+$END_MARK
+EOF
+)
+
+conflicts=""
+if ! has_managed_block; then
+  conflicts=$(unmanaged_conflicts || true)
+  if [ -n "$conflicts" ] && [ "$merge" != 1 ]; then
+    printf '%s: REFUSING — %s already defines hook entries we would sit beside:\n' \
+      "$PROG" "$config" >&2
+    printf '%s\n' "$conflicts" | sed 's/^/  /' >&2
+    printf '%s: nothing was written. Re-run with --merge to install alongside them\n' "$PROG" >&2
+    printf '%s: (your entries are never edited, moved or removed).\n' "$PROG" >&2
+    exit 3
+  fi
+fi
+
+if [ "$dry_run" = 1 ]; then
+  note "DRY RUN — would write into $config:"
+  printf '%s\n' "$block"
+  exit 0
+fi
+
+mkdir -p "$codex_home" || die "cannot create $codex_home" 1
+block_file=$(mktemp "${TMPDIR:-/tmp}/colloquy-codex-block.XXXXXX") || die 'cannot make a temp file' 1
+trap 'rm -f "$block_file"' EXIT
+printf '%s\n' "$block" >"$block_file"
+
+outcome=$(rewrite_config install "$block_file") || die "failed to write $config" 1
+if [ "$outcome" = unchanged ]; then
+  note "already installed in $config; no changes"
+  exit 0
+fi
+note "installed into $config"
+[ -n "$conflicts" ] && note "installed alongside pre-existing unmanaged hook entries (--merge)"
+note "state dir: $state_dir"
+note "NEXT: start Codex and approve the two Colloquy hooks when it asks. Until you"
+note "approve them Codex will not run them — an untrusted hook is inert, not silent-fail."
+exit 0

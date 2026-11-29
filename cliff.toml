@@ -1,0 +1,79 @@
+
+[changelog]
+header = """
+# Changelog\n
+"""
+body = """
+{% if version %}\
+    ## [{{ version }}] - {{ timestamp | date(format="%Y-%m-%d") }}
+{% else %}\
+    ## [Unreleased]
+{% endif %}\
+{% for group, commits in commits | group_by(attribute="group") %}
+    ### {{ group }}
+    {% for commit in commits %}
+        - {{ commit.message | split(pat="\n") | first | trim }}\
+    {% endfor %}
+{% endfor %}\n
+"""
+footer = ""
+trim = true
+
+[git]
+conventional_commits = false
+filter_unconventional = false
+filter_commits = false
+tag_pattern = "(v[0-9].*|[0-9]{4}\\.[0-9]{2}\\.[0-9]{2}.*)"
+sort_commits = "oldest"
+topo_order = false
+
+commit_preprocessors = [
+    { pattern = '^(\w+!?)\((?:colloquy-[a-z0-9]{3}(?:\.[0-9]+)*(?:/[a-z0-9]+)*|[a-z0-9]{3}(?:\.[0-9]+)*|integration)\)', replace = '${1}' },
+    { pattern = ' *\((?:closes |review [^)]*|colloquy-[a-z0-9]{3}\b)[^)]*\)', replace = '' },
+    { pattern = ',? *colloquy-[a-z0-9]{3}(?:\.[0-9]+)*\b', replace = '' },
+    { pattern = '(?m) *\((?:[A-Z][0-9]+(?:[ ,]+(?:[A-Z][0-9]+|CLI))*|[a-z0-9]{3}(?:\.[0-9]+)+|[a-z0-9]{3} rung [0-9]+|[a-z]+-[a-z0-9]{3}(?: v[0-9]+)?|Gemini.s wildcard)\)$', replace = '' },
+    { pattern = '^(\w+)\(lens\)', replace = '${1}(plugin)' },
+    { pattern = ' \+ 4 review fixes', replace = '' },
+    { pattern = ' \+ adversarial conformance fixture', replace = '' },
+    { pattern = '^feat: the front door — ', replace = 'feat: ' },
+    { pattern = '^[Cc]lose(?:\([^)]*\))?: ', replace = 'feat: ' },
+    { pattern = ' — rung [0-9]+,', replace = ' —' },
+    { pattern = ', parity-gated', replace = '' },
+    { pattern = ' *\([a-z0-9]{3}(?:/[a-z0-9]{3})+\)', replace = '' },
+    { pattern = '; probe-trust-domain runs on a stock host', replace = '' },
+    { pattern = '\blens\b', replace = 'plugin' },
+    { pattern = 'harden phase 3e ', replace = 'harden ' },
+    { pattern = ' from the cold-agent trials', replace = '' },
+    { pattern = ", not the literal 'homelab'", replace = ' instead of using one fixed value' },
+]
+
+commit_parsers = [
+    { message = "^Merge", skip = true },
+    { message = "^merge:", skip = true },
+    { message = "^Revert \"", skip = true },
+    { message = "^wip", skip = true },
+    { message = "^Co-Authored-By:", skip = true },
+    { message = "^bd ", skip = true },
+    { message = "^beads:", skip = true },
+    { message = '(?i)^[^\n]*\b(bank|reconcile|lanes?|waves?)\b', skip = true },
+    { message = '^\w+\((bd|beads|probe|packaging)\)', skip = true },
+    { message = '(?i)^[^\n]*\b(fixtures?|with-fixture|conformance|gate[sd]?|probe-[a-z-]+|corpus|golden|lint[a-z-]*|latency|ceilings?|release-check|CI|owner[ -](?:terms|names|path|string)|private[- ]terms|public export|excluded paths|collide with real|BEADS_ACTOR|dispatcher|cooldown \+ DM attribution|fleet|codex memories|status sheet|h4z|undeclared scanner|say_to_tail|field exercise|refresh CLAUDE\.md)\b', skip = true },
+    { message = '^[^\n]*\bL[0-9]+\b', skip = true },
+    { message = '(?i)^[^\n]*\b(spine|shared core|onto (?:lib/colloquy )?core|surfaces\.tsv|state-machine audit|gitleaks run)\b', skip = true },
+    { message = '(?i)^[^\n]*(Bash 3\.2 compatible|Python 3\.9 compatible)', skip = true },
+    { body = "BREAKING CHANGE", group = "Breaking" },
+
+    { message = "^[Cc]lose[( ]", group = "Features" },
+    { message = "^feat", group = "Features" },
+    { message = "^fix", group = "Bug Fixes" },
+    { message = "^perf", group = "Performance" },
+
+    { message = ".*", skip = true },
+]
+
+link_parsers = []
+
+[bump]
+features_always_bump_minor = true
+breaking_always_bump_major = true
+initial_tag = "0.1.0"

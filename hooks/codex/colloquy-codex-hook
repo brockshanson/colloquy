@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+
+emit_none() { printf '{}\n'; exit 0; }
+
+diag() { printf 'colloquy-codex-hook: %s\n' "$1" >&2; }
+
+here=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd) || emit_none
+self="$here/$(basename -- "${BASH_SOURCE[0]:-$0}")"
+
+adapter=""
+for cand in "$here/../colloquy-hook-adapter" "$here/colloquy-hook-adapter"; do
+  if [ -f "$cand" ]; then adapter="$cand"; break; fi
+done
+[ -n "$adapter" ] || { diag "shared adapter not found"; emit_none; }
+python=$("${adapter%/*}/colloquy-python") || emit_none
+
+out=$("$python" -I "$adapter" codex "$self" "$@")
+[ -n "$out" ] || emit_none
+printf '%s\n' "$out"
+exit 0

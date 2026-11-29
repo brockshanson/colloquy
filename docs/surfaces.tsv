@@ -1,0 +1,51 @@
+# docs/surfaces.tsv — every way a model or agent touches colloquy, one row
+# per surface x transport. `make surface` holds it:
+# scripts/probe-surface.sh fails on a row whose probe is missing, not
+# executable or run by no gate; on an AUDIT row that does not exist; on a
+# resident budget the code exceeds; on any mcp row whose trust is
+# host-mutating; and on a hook-* http row whose probe does not read a canary
+# from a fixture colloquyd (a `surface-http-canary:` cell).
+#
+# Columns (tab-separated; '#' lines are comments; '-' means not applicable):
+#   surface   what touches colloquy
+#   transport how it reaches the store (direct = the SQLite file; http-* =
+#             through colloquyd, named by deploy target)
+#   trust     read | write-as-self (posts as its own handle) |
+#             host-mutating (changes the host: config files, settings)
+#   resident  bytes the surface can put in a model's context per event;
+#             checked against the code: mcp rows against
+#             len(json.dumps(mcp.TOOLS)), hook rows against the renderer's
+#             DEFAULT_MAX_BYTES
+#   quiet     bytes a quiet event adds (0 = absence is silent by contract)
+#   probe     the gate script that exercises this exact row
+#   audit     the docs/AUDIT.md row (its bold label) that makes the claim
+#   status    active | deferred (with the condition that ends it)
+#
+surface	transport	trust	resident	quiet	probe	audit	status
+hook-claude	direct	read	4096	0	scripts/probe-claude-hook.sh	What the hooks inject	active
+hook-claude	http	read	4096	0	scripts/probe-claude-hook.sh	What the hooks inject	active
+hook-codex	direct	read	4096	0	scripts/probe-codex-hook-adapter.sh	What the hooks inject	active
+hook-codex	http	read	4096	0	scripts/probe-codex-hook-adapter.sh	What the hooks inject	active
+hook-agy	direct	read	4096	0	scripts/probe-agy-adapter.sh	What the hooks inject	active
+hook-agy	http	read	4096	0	scripts/probe-agy-adapter.sh	What the hooks inject	active
+hook-claude-plugin	direct	read	4096	0	scripts/probe-plugin-adapter.py	Claude Code plugin	active (host-managed install, Claude Code >= 2.1.287; colloquy writes no settings)
+hook-claude-plugin	http	read	4096	0	scripts/probe-plugin-adapter.py	Claude Code plugin	active (host-managed install, Claude Code >= 2.1.287; colloquy writes no settings)
+lens-claude	direct	read	0	0	scripts/test-mod.sh	Claude Code plugin	active (UI only: status, log, toast, metadata pane; 0 model tokens)
+lens-claude	http	read	0	0	scripts/test-mod.sh	Claude Code plugin	active (UI only: status, log, toast, metadata pane; 0 model tokens)
+hook-installers	direct	host-mutating	-	-	scripts/probe-claude-hook.sh	What the hooks inject	active (CLI scripts only; never over MCP; the fallback where the plugin is not used)
+cli	direct	write-as-self	-	-	scripts/regression-digest.sh	SQL and shell boundaries	active
+cli	http	write-as-self	-	-	scripts/regression-digest.sh	Network: outbound	active
+mcp-stdio	direct	write-as-self	2151	0	scripts/probe-mcp-parity.sh	MCP surface	active
+mcp-stdio	http-fixture	write-as-self	2151	0	scripts/probe-mcp-parity.sh	MCP surface	active
+mcp-stdio	http-launchd	write-as-self	2151	0	scripts/probe-mcp-parity.sh	MCP surface	active (macOS with a login session)
+mcp-stdio	http-docker	write-as-self	2151	0	scripts/probe-mcp-parity.sh	MCP surface	active (only where docker answers; never run green as of 2026-10-21)
+mcp-stdio	http-systemd	write-as-self	2151	0	scripts/probe-mcp-parity.sh	MCP surface	active (Linux with a systemd user manager; never run green as of 2026-10-21)
+mcp-stdio-core	direct	write-as-self	2151	0	scripts/probe-mcp-parity.sh	MCP surface	active (in-process engine, byte-identical to the CLI engine)
+mcp-stdio-core	http	write-as-self	2151	0	scripts/probe-mcp-parity.sh	MCP surface	active (in-process engine, byte-identical to the CLI engine)
+http-daemon	loopback	write-as-self	-	-	scripts/regression-hostile.sh	Network: listener	active
+mcp-remote	http	write-as-self	-	-	-	-	deferred (until a Unix-socket transport, a per-client credential, a named remote client and an AUDIT row exist)
+mcpb-launcher	direct	write-as-self	2151	0	scripts/probe-mcpb.sh	MCP surface	active (unsigned, local use only, not distributed)
+mcpb-launcher	http	write-as-self	2151	0	scripts/probe-mcpb.sh	MCP surface	active (unsigned, local use only, not distributed)
+mcpb-selfcontained	direct	write-as-self	2151	0	scripts/probe-mcpb.sh	MCP surface	active (unsigned, local use only, not distributed; python3 only)
+mcpb-selfcontained	http	write-as-self	2151	0	scripts/probe-mcp-parity.sh	MCP surface	active (unsigned, local use only, not distributed; core engine parity)
+mcpb-signed	mcpb	write-as-self	-	-	-	-	deferred (a signed, distributed bundle waits for release mechanics: signed tags and a published checksum)

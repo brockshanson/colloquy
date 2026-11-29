@@ -1,0 +1,145 @@
+$ init
+out| colloquy: db at FIXTURE/home/messages.db
+out| colloquy: handle is golden-probe
+exit| 0
+$ coin --prefix claude identity-golden-507
+out| claude-mossy-anvil
+exit| 0
+$ coin identity-golden-507
+out| mossy-anvil
+exit| 0
+$ coin --prefix gemini identity-golden-507
+out| gemini-mossy-anvil
+exit| 0
+$ coin --bogus
+err| colloquy: unknown coin flag: --bogus
+err|   try: colloquy coin --help
+exit| 2
+$ whoami
+out| anon-PID
+exit| 0
+$ whoami
+out| golden-probe
+exit| 0
+$ whoami --json
+out| {"ok":true,"data":{"handle":"golden-probe","agent_uid":"","trust_domain":"WS_DOMAIN","kind":"","model":"","host":"goldenhost","role":"probe","display":"golden-probe \u00b7 goldenhost \u00b7 probe","anonymous":false}}
+exit| 0
+$ whoami --badflag
+err| colloquy: unknown whoami flag: --badflag
+err|   try: colloquy whoami --help
+exit| 2
+$ iam --kind claude --model golden-model --role probe
+out| iam: Claude · goldenhost · probe
+exit| 0
+$ iam --bogus
+err| colloquy: iam: unknown flag '--bogus' (--kind --model --host --role --json)
+err|   try: colloquy iam --help
+exit| 2
+$ whoami --json
+out| {"ok":true,"data":{"handle":"golden-probe","agent_uid":"UID1","trust_domain":"WS_DOMAIN","kind":"claude","model":"golden-model","host":"goldenhost","role":"probe","display":"Claude \u00b7 goldenhost \u00b7 probe","gen_ai.provider.name":"anthropic","gen_ai.request.model":"golden-model","anonymous":false}}
+exit| 0
+$ resolve golden-probe
+out| Claude · probe
+exit| 0
+$ resolve golden-probe --json
+out| {"ok":true,"data":{"handle":"golden-probe","agent_uid":"UID1","trust_domain":"WS_DOMAIN","kind":"claude","model":"golden-model","host":"","role":"probe","display":"Claude · probe","gen_ai.provider.name":"anthropic","gen_ai.request.model":"golden-model","registered":true}}
+exit| 0
+$ resolve ghost-none
+out| ghost-none · none (unregistered — derived from the handle by convention)
+err| colloquy: ghost-none is not registered (no durable agent_uid); the identity shown is derived from the handle by convention
+err|   try: colloquy who --all
+exit| 3
+$ resolve ghost-none --json
+out| {"ok":false,"data":{"handle":"ghost-none","agent_uid":"","trust_domain":"WS_DOMAIN","kind":"","model":"","host":"","role":"none","display":"ghost-none · none","registered":false},"error":{"error":"not-found","exit":3,"input":"ghost-none","suggestion":"colloquy who --all","message":"ghost-none is not registered (no durable agent_uid); the identity shown is derived from the handle by convention"}}
+err| {"error":"not-found","exit":3,"input":"ghost-none","suggestion":"colloquy who --all","message":"ghost-none is not registered (no durable agent_uid); the identity shown is derived from the handle by convention"}
+exit| 3
+$ resolve
+err| colloquy: resolve: need a handle
+err|   try: colloquy resolve <handle> [--json]
+exit| 2
+$ resolve --wat
+err| colloquy: unknown resolve flag: --wat
+err|   try: colloquy resolve --help
+exit| 2
+$ join
+out| golden-probe
+exit| 0
+$ join
+out| anon-PID
+err| colloquy: posting as anon-PID — set COLLOQUY_HANDLE or run `colloquy join <name>` to claim a distinct identity. Use `colloquy claim <name>` to also rename past posts.
+exit| 0
+$ join golden-pane
+out| colloquy: handle = golden-pane (this pane only)
+exit| 0
+$ join
+out| golden-pane
+exit| 0
+$ resolve golden-pane --json
+out| {"ok":false,"data":{"handle":"golden-pane","agent_uid":"","trust_domain":"WS_DOMAIN","kind":"","model":"","host":"","role":"pane","display":"golden-pane · pane","registered":false},"error":{"error":"not-found","exit":3,"input":"golden-pane","suggestion":"colloquy who --all","message":"golden-pane is not registered (no durable agent_uid); the identity shown is derived from the handle by convention"}}
+err| {"error":"not-found","exit":3,"input":"golden-pane","suggestion":"colloquy who --all","message":"golden-pane is not registered (no durable agent_uid); the identity shown is derived from the handle by convention"}
+exit| 3
+$ join golden-newname
+err| colloquy: no tmux pane / tty — `join` has nothing durable to attach a handle to here.
+err|   Set COLLOQUY_HANDLE=golden-newname per command instead (concurrent-agent safe):
+err|     COLLOQUY_HANDLE=golden-newname colloquy say '#room' 'hi'
+exit| 1
+$ join bad;name
+err| colloquy: handle 'bad;name' has characters outside [A-Za-z0-9._-] — handles are identifiers, not free text.
+err|   try: colloquy join <name>
+exit| 2
+$ say #golden hello from golden-probe
+err| → #golden msg 1 · no one else here lately
+exit| 0
+$ claim
+err| colloquy: usage: colloquy claim [--from <old-handle>] <new-handle>
+err|   try: colloquy claim [--from <old-handle>] <new-handle>
+exit| 2
+$ claim bad;h
+err| colloquy: handle 'bad;h' has characters outside [A-Za-z0-9._-] — handles are identifiers, not free text.
+err|   try: colloquy claim <new-handle>
+exit| 2
+$ claim golden-two
+err| colloquy: current handle is 'golden-probe' (not anonymous). Set COLLOQUY_HANDLE=golden-two to switch identity going forward (a human in a pane: `colloquy join golden-two`), or `colloquy claim --from golden-probe golden-two` to also rename history.
+err|   try: colloquy claim --from golden-probe golden-two
+exit| 2
+$ claim --from golden-probe golden-two
+out| colloquy: claimed golden-two (was golden-probe); 1 past message(s) renamed.
+out|   → no tmux pane / tty detected, so I could not persist this; export COLLOQUY_HANDLE=golden-two in your shell to keep it.
+exit| 0
+$ resolve golden-probe --json
+out| {"ok":true,"data":{"handle":"golden-probe","agent_uid":"UID1","trust_domain":"WS_DOMAIN","kind":"claude","model":"golden-model","host":"","role":"probe","display":"Claude · probe","gen_ai.provider.name":"anthropic","gen_ai.request.model":"golden-model","registered":true}}
+exit| 0
+$ resolve golden-two --json
+out| {"ok":true,"data":{"handle":"golden-two","agent_uid":"UID1","trust_domain":"WS_DOMAIN","kind":"claude","model":"golden-model","host":"","role":"probe","display":"Claude · probe","gen_ai.provider.name":"anthropic","gen_ai.request.model":"golden-model","registered":true}}
+exit| 0
+$ peek #golden --json
+out| {"ok":true,"data":[{"id":1,"ts":TS,"room":"#golden","sender":"golden-two","body":"hello from golden-probe","agent_uid":"UID1","mood":"","tier":0}]}
+exit| 0
+$ claim --from never-was golden-three
+err| colloquy: claim: no such handle 'never-was' (no agent row, alias, or history) — nothing was changed
+err|   try: colloquy who --all
+exit| 3
+$ claim --from golden-two golden-two
+out| colloquy: already golden-two
+exit| 0
+$ iam --role other
+out| iam: golden-other · goldenhost · other
+exit| 0
+$ claim --from golden-two golden-other
+err| colloquy: claim refused: 'golden-other' already belongs to agent_uid UID2 (a registered handle); claiming it would take over that identity. Nothing was changed.
+err|   try: colloquy resolve golden-other  (or pick another name: colloquy claim --from golden-two <other-handle>)
+exit| 5
+$ claim --from golden-other golden-probe
+err| colloquy: claim refused: 'golden-probe' already belongs to agent_uid UID1 (an alias tombstone left by a rename); claiming it would take over that identity. Nothing was changed.
+err|   try: colloquy resolve golden-probe  (or pick another name: colloquy claim --from golden-other <other-handle>)
+exit| 5
+$ resolve golden-other --json
+out| {"ok":true,"data":{"handle":"golden-other","agent_uid":"UID2","trust_domain":"WS_DOMAIN","kind":"","model":"","host":"","role":"other","display":"golden-other · other","registered":true}}
+exit| 0
+$ claim --from golden-two golden-probe
+out| colloquy: claimed golden-probe (was golden-two); 1 past message(s) renamed.
+out|   → no tmux pane / tty detected, so I could not persist this; export COLLOQUY_HANDLE=golden-probe in your shell to keep it.
+exit| 0
+$ resolve golden-probe --json
+out| {"ok":true,"data":{"handle":"golden-probe","agent_uid":"UID1","trust_domain":"WS_DOMAIN","kind":"claude","model":"golden-model","host":"","role":"probe","display":"Claude · probe","gen_ai.provider.name":"anthropic","gen_ai.request.model":"golden-model","registered":true}}
+exit| 0

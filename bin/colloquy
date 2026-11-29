@@ -1,0 +1,4027 @@
+#!/usr/bin/env bash
+
+if [ "${BASH_VERSINFO[0]:-0}" -lt 4 ]; then
+  if [ -z "${_COLLOQUY_REEXEC:-}" ]; then
+    for _cq_bash in /opt/homebrew/bin/bash /usr/local/bin/bash /usr/bin/bash bash; do
+      _cq_major=$("$_cq_bash" -c 'echo "${BASH_VERSINFO[0]}"' 2>/dev/null) || _cq_major=0
+      if [ "${_cq_major:-0}" -ge 4 ]; then
+        _COLLOQUY_REEXEC=1 exec "$_cq_bash" "$0" "$@"
+      fi
+    done
+  fi
+  echo "colloquy: needs bash >= 4; this is ${BASH_VERSION:-unknown} and no newer bash was found." >&2
+  echo "  install one:  brew install bash" >&2
+  exit 1
+fi
+unset _cq_bash _cq_major 2>/dev/null || true
+
+set -euo pipefail
+
+if [[ -n "${COLLOQUY_DB:-}" ]]; then
+  DB="$COLLOQUY_DB"; CQ_DB_SOURCE=COLLOQUY_DB
+elif [[ -n "${COLLOQUY_HOME:-}" ]]; then
+  DB="${COLLOQUY_HOME%/}/messages.db"; CQ_DB_SOURCE=COLLOQUY_HOME
+elif [[ -n "${XDG_DATA_HOME:-}" ]]; then
+  DB="${XDG_DATA_HOME%/}/colloquy/messages.db"; CQ_DB_SOURCE=XDG_DATA_HOME
+else
+  DB="$HOME/.local/share/colloquy/messages.db"; CQ_DB_SOURCE=default
+fi
+case "$DB" in
+  */*) DATA_DIR="${DB%/*}"; DATA_DIR="${DATA_DIR:-/}" ;;
+  *)   DATA_DIR=. ;;
+esac
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/colloquy"
+
+
+if [[ -t 1 && -z "${NO_COLOR:-}" && "${TERM:-}" != dumb ]]; then
+  C_DIM=$'\e[2m'
+  C_RST=$'\e[0m'
+  C_SENDER=$'\e[38;5;179m'
+else
+  C_DIM='' C_RST='' C_SENDER=''
+fi
+
+case "${COLLOQUY_GLYPHS:-}" in
+  ascii|unicode) ;;
+  *)
+    _cq_loc="${LC_ALL:-${LC_CTYPE:-${LANG:-}}}"
+    if [[ -z "$_cq_loc" || "$_cq_loc" == *[Uu][Tt][Ff]8* || "$_cq_loc" == *[Uu][Tt][Ff]-8* ]]; then
+      COLLOQUY_GLYPHS=unicode
+    else
+      COLLOQUY_GLYPHS=ascii
+    fi
+    unset _cq_loc ;;
+esac
+export COLLOQUY_GLYPHS
+if [[ "$COLLOQUY_GLYPHS" == unicode ]]; then
+  G_ARROW='→' G_HOOK='↳' G_DOT='·' G_DASH='—' G_PROMPT='▸'
+else
+  G_ARROW='->' G_HOOK='->' G_DOT='-' G_DASH='--' G_PROMPT='>'
+fi
+
+FRAME_ENABLED=1
+FRAME_SILENCE_THRESHOLD=1800
+
+die() { printf 'colloquy: %s\n' "$*" >&2; exit 1; }
+
+CQ_DEP_INVENTORY=(
+  'bash|hard|always|Bash >= 4 runtime; the launcher re-execs to reach one|the CLI cannot even parse under Bash 3.2 — the launcher exits with guidance'
+  'jq|hard|always|hard dependency — every read/write path|hard dependency; every verb but doctor/help/version will refuse to run'
+  'python3|hard|always|Python >= 3.11 stdlib runtime — every read/write path|hard dependency (see the install guide for setup)'
+  'sqlite3|optional|optional|sqlite3 CLI — panes default room list and the did-you-mean room hint, direct mode|every core verb uses the Python sqlite3 module, so only panes (pass room names) and the did-you-mean room hint degrade in direct mode'
+  'curl|optional|optional|panes default room list and the did-you-mean room hint over HTTP; doctor daemon probe|every core verb reaches the daemon through Python, so only panes (pass room names) and the did-you-mean room hint degrade over HTTP, and doctor probes the daemon with Python'
+  'tmux|optional|optional|chat · panes|chat and panes unavailable; every other verb works'
+  'fzf|optional|optional|log browser|log unavailable; every other verb works'
+)
+
+_cq_python_resolve() {
+  if [[ -z "${CQ_PYTHON_STATUS:-}" ]]; then
+    local dir="${BASH_SOURCE[0]%/*}" selector
+    [[ "$dir" != "${BASH_SOURCE[0]}" ]] || dir=.
+    [[ ! -L "${BASH_SOURCE[0]}" ]] || dir=$(_real_source_dir)
+    for selector in "$dir/hooks/colloquy-python" "$dir/../hooks/colloquy-python"; do
+      [[ -r "$selector" ]] && break
+    done
+    CQ_PYTHON_STATUS=missing
+    if [[ -r "$selector" ]]; then
+      # shellcheck source=hooks/colloquy-python
+      source "$selector"
+      CQ_PYTHON_STATUS=unsupported
+      if cq_python_find; then CQ_PYTHON_STATUS=ready; fi
+    fi
+  fi
+  [[ "$CQ_PYTHON_STATUS" == ready ]]
+}
+
+_cq_python_require() {
+  if ! _cq_python_resolve; then
+    if [[ "$CQ_PYTHON_STATUS" == missing ]]; then
+      die "cannot find the Python launcher next to the CLI — broken install?"
+    fi
+    cq_python_refuse
+    exit 1
+  fi
+}
+
+_cq_dep_present() { # <name> → 0 iff present (bash: the RUNNING major >= 4)
+  case "$1" in
+    bash) [[ "${BASH_VERSINFO[0]:-0}" -ge 4 ]] ;;
+    python3) _cq_python_resolve || [[ -n "${CQ_PYTHON_PATH:-}" ]] ;;
+    *)    command -v "$1" >/dev/null 2>&1 ;;
+  esac
+}
+
+_cq_dep_usable() { # <name> → 0 iff present and version-supported
+  case "$1" in
+    python3) _cq_python_resolve ;;
+    *) _cq_dep_present "$1" ;;
+  esac
+}
+
+_cq_dep_path() { # <name> → resolved path, empty if absent
+  case "$1" in
+    bash) printf '%s' "${BASH:-}" ;;
+    python3) _cq_python_resolve || :; printf '%s' "${CQ_PYTHON_PATH:-}" ;;
+    *)    command -v "$1" 2>/dev/null || true ;;
+  esac
+}
+
+_cq_dep_version() {
+  case "$1" in
+    bash)    printf '%s' "${BASH_VERSION:-}" ;;
+    jq)      jq --version 2>/dev/null ;;
+    python3) _cq_python_resolve || :; printf '%s' "${CQ_PYTHON_VERSION:-}" ;;
+    sqlite3) sqlite3 -version 2>/dev/null | awk '{print $1}' ;;
+    curl)    curl --version 2>/dev/null | awk 'NR==1{print $2}' ;;
+    tmux)    tmux -V 2>/dev/null | awk '{print $2}' ;;
+    fzf)     fzf --version 2>/dev/null | awk '{print $1}' ;;
+  esac
+}
+
+cq_python_c() {
+  local program="$1"; shift
+  cq_pylaunch '' -c "$program" "$@"
+}
+
+read -r -d '' CQ_PY_BOOT <<'PY' || true
+import sys
+sys.dont_write_bytecode = True
+if sys.path and sys.path[0] == "":
+    sys.path.pop(0)
+lib, mode, target = sys.argv[1:4]
+if lib:
+    sys.path.insert(0, lib)
+if mode == "-m":
+    import runpy
+    sys.argv = [target] + sys.argv[4:]
+    runpy.run_module(target, run_name="__main__", alter_sys=True)
+else:
+    sys.argv = ["-c"] + sys.argv[4:]
+    exec(compile(target, "<string>", "exec"),
+         {"__name__": "__main__", "__builtins__": __builtins__})
+PY
+_cq_py_cmd() {
+  _cq_python_require
+  CQ_PY_CMD=("$CQ_PYTHON_PATH" -I -c "$CQ_PY_BOOT" "$1" "$2" "$3")
+}
+cq_pylaunch() { # <lib-or-''> <-m module | -c program> [args...]
+  _cq_py_cmd "$1" "$2" "$3"; shift 3
+  "${CQ_PY_CMD[@]}" "$@"
+}
+
+_cq_dep_relevant() { # <needs> → 0 iff relevant now
+  case "$1" in
+    always) return 0 ;;
+    direct) [[ -z "${COLLOQUY_HTTP:-}" || "${COLLOQUY_HTTP_READS:-1}" == "0" ]] ;;
+    http)   [[ -n "${COLLOQUY_HTTP:-}" ]] ;;
+    *)      return 1 ;;
+  esac
+}
+
+_cq_dep_gate() {
+  local cmd="$1"; shift || true
+  case "$cmd" in
+    doctor|help|-h|--help|""|version|--version|-V) return 0 ;;
+    whoami) (( $# == 0 )) && return 0 ;;
+  esac
+  local row name class missing=""
+  for row in "${CQ_DEP_INVENTORY[@]}"; do
+    IFS='|' read -r name class _ <<< "$row"
+    [[ "$class" == "hard" ]] || continue
+    if [[ "$name" == python3 ]]; then
+      _cq_python_require
+    else
+      _cq_dep_present "$name" || missing="${missing:+$missing, }$name"
+    fi
+  done
+  [[ -n "$missing" ]] && die "missing required tool(s): $missing — colloquy needs them for both direct and HTTP-routed reads/writes. Install and retry, or run \`colloquy doctor\` for a full dependency report."
+  return 0
+}
+
+CQ_JSON=0
+cq_err() { # <type> <input> <suggestion> <message...>
+  local type="$1" input="$2" suggestion="$3"; shift 3
+  local code obj
+  case "$type" in
+    usage) code=2 ;; not-found) code=3 ;; conflict) code=5 ;; *) code=1 ;;
+  esac
+  if (( CQ_JSON )); then
+    obj=$(json_obj error "$type" input "$input" suggestion "$suggestion" message "$*")
+    # exit is the one number in the object (contract §2.4); json_obj quotes
+    # every value, so it is spliced in after "error".
+    obj="${obj/,\"input\":/,\"exit\":$code,\"input\":}"
+    printf '{"ok":false,"error":%s}\n' "$obj"
+    printf '%s\n' "$obj" >&2
+  else
+    printf 'colloquy: %s\n' "$*" >&2
+    [[ -n "$suggestion" ]] && printf '  try: %s\n' "$suggestion" >&2
+  fi
+  exit "$code"
+}
+
+cq_emit_verdict() { # <data-json> <failed:0|1> <input> <suggestion> <message>
+  local data="$1" failed="$2" obj
+  if (( ! failed )); then
+    printf '{"ok":true,"data":%s}\n' "$data"
+    return 0
+  fi
+  obj=$(printf '{"error":"fail","exit":1,"input":"%s","suggestion":"%s","message":"%s"}' \
+    "$(_cq_json_escape "$3")" "$(_cq_json_escape "$4")" "$(_cq_json_escape "$5")")
+  printf '{"ok":false,"data":%s,"error":%s}\n' "$data" "$obj"
+}
+
+_cq_need_val() { # <flag> <try> <argc> [next-arg]
+  (( $3 > 1 )) || cq_err usage "$1" "$2" "$1 needs a value"
+  [[ "${4-}" != -* ]] \
+    || cq_err usage "$1" "$2" "$1 needs a value, got the flag '$4' (the value goes right after $1)"
+}
+
+_cq_one_pos() {
+  [[ -z "$3" ]] || cq_err usage "$4" "$2" "$1 takes one argument; got an extra '$4'"
+}
+
+_cq_fixture_guard() {
+  [[ -n "${COLLOQUY_FIXTURE_ROOT:-}" ]] || return 0
+  local root="${COLLOQUY_FIXTURE_ROOT%/}/" why=''
+  case "$DB" in
+    */../*) why="the database path $DB climbs out with '..'" ;;
+    "$root"*) ;;
+    *) why="the database $DB is outside it" ;;
+  esac
+  local want="${COLLOQUY_FIXTURE_HTTP:-}"
+  if [[ -z "$why" ]]; then
+    case "$CONFIG_DIR" in
+      "$root"*) ;;
+      *) why="the config dir $CONFIG_DIR is outside it" ;;
+    esac
+  fi
+  if [[ -z "$why" && "${COLLOQUY_HTTP:-}" != "$want" ]]; then
+    [[ -n "$want" ]] || want='none: direct-SQLite mode'
+    why="COLLOQUY_HTTP=${COLLOQUY_HTTP:-} is not the fixture's own ($want)"
+  fi
+  [[ -z "$why" ]] && return 0
+  cq_err usage "$COLLOQUY_FIXTURE_ROOT" \
+    "scripts/with-fixture.sh -- <command>   (run it directly; never through bash -l/-lc or a profile)" \
+    "refusing to run: inside a with-fixture.sh fixture ($COLLOQUY_FIXTURE_ROOT) but $why — a nested login shell or profile probably restored the live environment"
+}
+
+sqlquote() { printf "%s" "$1" | sed "s/'/''/g"; }
+
+shquote() { local s=${1//\'/\'\\\'\'}; printf "'%s'" "$s"; }
+
+assert_room_safe() {
+  case "$1" in
+    *[!A-Za-z0-9@#/_.:+~-]*) return 1 ;;
+  esac
+  return 0
+}
+
+assert_handle_safe() {
+  [[ -z "$1" ]] && return 1
+  case "$1" in
+    *[!A-Za-z0-9._-]*) return 1 ;;
+  esac
+  return 0
+}
+
+pathsafe() { printf '%s' "$1" | LC_ALL=C tr -c 'A-Za-z0-9._-' '_'; }
+
+tmux_title_safe() {
+  local s=$1 prev
+  # A single ordered pass is insufficient: stripping a later token can expose
+  # an earlier one (`##[{pane_id}` -> `#{pane_id}`). Iterate to a fixed point.
+  # Every changing pass removes two bytes, so termination is bounded by input
+  # length while preserving all non-introducer payload bytes exactly.
+  while :; do
+    prev=$s
+    s=${s//'#{'/}; s=${s//'#['/}; s=${s//'#('/}
+    [[ "$s" == "$prev" ]] && break
+  done
+  printf '%s' "$s"
+}
+now_epoch() { date +%s; }
+
+_cq_room_no_linebreak() {
+  [[ "$2" == *$'\n'* || "$2" == *$'\r'* ]] || return 0
+  cq_err usage "$(printf '%q' "$2")" "colloquy $1 '#room' ..." \
+    "a room name cannot contain a line break (CR or LF)"
+}
+
+normalize_room() {
+  local r="$1"
+  [[ -z "$r" ]] && { printf ''; return; }
+  case "$r" in
+    @*) printf '%s' "$r"; return ;;
+    \#*) ;;
+    *)  r="#$r" ;;
+  esac
+  local body="${r#\#}"
+  body="${body//:/\/}"
+  body="${body//./\/}"
+  while [[ "$body" == *//* ]]; do body="${body//\/\//\/}"; done
+  body="${body#/}"
+  body="${body%/}"
+  printf '#%s' "$body"
+}
+
+_cooler_within_limit() {
+  local room="$1" body="$2"
+  [[ "$room" != "#cooler/"* ]] && return 0
+  [[ ${#body} -le 280 ]] && return 0
+  [[ "${COLLOQUY_COOLER_LONG_OK:-}" == "1" ]] && return 0
+  return 1
+}
+
+looks_like_shell_command() {
+  local first="${1%% *}"
+  case "$first" in
+    ls|cd|pwd|clear|exit|logout|history|cat|grep|rg|find|fd|vim|vi|nano|bat|emacs| \
+    git|ssh|scp|rsync|ps|kill|jobs|fg|bg|top|htop|df|du|free|uptime|whoami| \
+    mkdir|rm|cp|mv|touch|ln|chmod|chown|head|tail|less|more|awk|sed|sort|uniq| \
+    wc|tr|cut|tee|brew|npm|yarn|pnpm|pip|uv|apt|sudo|man|which|where|echo|printf| \
+    bd|colloquy|claude|codex|gemini)
+      return 0 ;;
+    *)
+      return 1 ;;
+  esac
+}
+
+cqsql() {
+  _cq_dep_present sqlite3 || die "this command needs the sqlite3 CLI in direct mode and it is missing. Install sqlite3, pass room names explicitly, or route via a daemon (COLLOQUY_HTTP); run \`colloquy doctor\` for the full dependency report."
+  sqlite3 -cmd ".timeout 5000" "$@"
+}
+
+# fragments written at the call site (a quoted literal or an outer column
+# reference), never raw user input. Inner aliases are mm/aa so an outer
+# `agents a` is not shadowed.
+cq_spoke_at() { # <room-sql> <handle-sql>
+  printf "(SELECT MAX(mm.ts) FROM messages mm LEFT JOIN agents aa ON aa.agent_uid = mm.agent_uid WHERE mm.room = %s AND COALESCE(aa.handle, mm.sender) = %s)" "$1" "$2"
+}
+
+CQ_US=$'\x1f'
+
+
+
+_cq_http_reply_ok() {
+  local method=$1 path=${2%%\?*} body=$3 filter
+  case "$method $path" in
+    "GET /health") [[ "$body" == "ok colloquyd/"* ]]; return ;;
+    "GET /peek")  # wire._peek_rows: typed rows
+      filter='type == "array" and all(.[]; type == "array" and length >= 6
+        and (.[0]|type) == "number" and (.[0]|floor) == .[0]
+        and (.[1]|type) == "number" and (.[1]|floor) == .[1]
+        and (.[2]|type) == "number" and (.[2]|floor) == .[2]
+        and ([.[3:6][]|type] | all(. == "string"))
+        and ([.[6:9][]|type] | all(. == "string" or . == "null")))' ;;
+    "GET /rooms"|"GET /sky"|"GET /coolers"|"GET /coolers/recent")
+      filter='type == "array"' ;;
+    "GET /mood") filter='type == "object" and has("mood")' ;;
+    "GET /resolve") filter='type == "object" and has("handle")' ;;
+    *) return 0 ;;
+  esac
+  # An empty body is never a colloquyd reply. Refused here,
+  # not by the filter: jq 1.6 (Debian 12, Ubuntu 22.04) exits 0 on empty
+  # input under -e where 1.7+ exits 4, so validity must not hang on jq.
+  [[ -n "$body" ]] || return 1
+  printf '%s' "$body" | jq -e "$filter" >/dev/null 2>&1
+}
+
+_cq_curl_target() {
+  local url="$1" base="${COLLOQUY_HTTP%/}"
+  CQ_CURL_ARGS=() CQ_CURL_URL="$url"
+  if [[ "$base" == unix:/* && "$url" == "$base"* ]]; then
+    CQ_CURL_ARGS=(--unix-socket "${base#unix:}")
+    local rest="${url#"$base"}"
+    CQ_CURL_URL="http://localhost/${rest#/}"
+  fi
+}
+
+http_get() {
+  local path="$1" timeout="${2:-5}"
+  local raw rc
+  _cq_curl_target "${COLLOQUY_HTTP%/}$path"
+  raw=$(curl -sS --noproxy '*' --max-time "$timeout" ${CQ_CURL_ARGS[@]+"${CQ_CURL_ARGS[@]}"} "$CQ_CURL_URL" \
+    -w $'\n''%{http_code}' 2>&1)
+  rc=$?
+  (( rc == 0 )) || return 1
+  local code="${raw##*$'\n'}" body="${raw%$'\n'*}"
+  if [[ "$code" =~ ^[0-9]+$ ]] && (( code >= 300 )); then
+    return 1
+  fi
+  _cq_http_reply_ok GET "$path" "$body" || return 1
+  printf '%s' "$body"
+}
+
+http_reads() {
+  [[ -z "${COLLOQUY_HTTP:-}" ]] && return 1
+  [[ "${COLLOQUY_HTTP_READS:-1}" == "0" ]] && return 1
+  return 0
+}
+
+json_obj() {
+  local out="{" first=1 k v
+  while (( $# >= 2 )); do
+    k="$1"; v="$2"; shift 2
+    (( first )) || out="${out},"
+    first=0
+    out="${out}\"$k\":$(printf '%s' "$v" | cq_python_c 'import json,sys; print(json.dumps(sys.stdin.read()))')"
+  done
+  printf '%s}' "$out"
+}
+
+if [[ $(printf '%(%Y)T' 0 2>/dev/null) == [0-9][0-9][0-9][0-9] ]]; then
+  CQ_PRINTF_TIME=1
+else
+  CQ_PRINTF_TIME=0
+fi
+
+fmt_time() {
+  local ts="$1" fmt="${2:-%H:%M:%S}"
+  if (( CQ_PRINTF_TIME )); then
+    printf "%($fmt)T" "$ts"
+    return 0
+  fi
+  date -r "$ts" +"$fmt" 2>/dev/null || date -d "@$ts" +"$fmt"
+}
+
+_cq_resolve_core_lib() {
+  [[ -n "${CQ_CORE_LIB:-}" ]] && return 0
+  local self dir cand
+  self=$(realpath "${BASH_SOURCE[0]}" 2>/dev/null) \
+    || self=$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null) \
+    || self="${BASH_SOURCE[0]}"
+  dir="$(dirname "$self")"
+  for cand in "$dir/lib" "$dir/../lib"; do
+    if [[ -d "$cand/colloquy" ]]; then
+      CQ_CORE_LIB="$(cd "$cand" && pwd)"
+      return 0
+    fi
+  done
+  die "cannot find the colloquy Python core (lib/colloquy) next to or above $dir — broken install?"
+}
+
+cq_py() {
+  _cq_resolve_core_lib
+  cq_pylaunch "$CQ_CORE_LIB" -m colloquy.cli "$@"
+}
+
+ensure_db() {
+  [[ -n "${COLLOQUY_HTTP:-}" && "${COLLOQUY_HTTP_READS:-1}" != "0" ]] && return 0
+  # shellcheck disable=SC2174  # leaf-only -m is the intent, not a mistake
+  mkdir -p -m 700 "$DATA_DIR"
+  _cq_resolve_core_lib
+  if (( ${CQ_JSON:-0} )); then
+    cq_pylaunch "$CQ_CORE_LIB" -m colloquy.ensure "$DB" --json
+  else
+    cq_pylaunch "$CQ_CORE_LIB" -m colloquy.ensure "$DB"
+  fi
+}
+
+_doctor_trust_domain_line() {
+  local v src body row
+  if [[ -n "${COLLOQUY_HTTP:-}" && -n "${CQ_DOCTOR_HTTP_BAD:-}" ]]; then
+    printf '  trust domain: not probed (COLLOQUY_HTTP is not a usable daemon URL)\n'
+    return 0
+  elif [[ -n "${COLLOQUY_HTTP:-}" ]]; then
+    body=$(_doctor_fetch "${COLLOQUY_HTTP%/}/health?trust=1") || body=''
+    if [[ "$body" == *" trust_domain="*" source="* ]]; then
+      v="${body#* trust_domain=}"; v="${v%% *}"
+      src="${body#* source=}"; src="${src%%[[:space:]]*}"
+      printf '  trust domain: %s (source=%s, reported by daemon)\n' "$v" "$src"
+    else
+      printf '  trust domain: unreported\n    (daemon unreachable or predates trust-domain reporting)\n'
+    fi
+    return 0
+  fi
+  v="${COLLOQUY_TRUST_DOMAIN:-}"
+  if [[ -n "$v" ]]; then
+    if [[ "$v" =~ ^[A-Za-z0-9._-]{1,64}$ ]]; then
+      printf '  trust domain: %s (source=env)\n' "$v"
+    else
+      printf '  trust domain: INVALID COLLOQUY_TRUST_DOMAIN — use 1-64 of [A-Za-z0-9._-]\n'
+    fi
+    return 0
+  fi
+  row=''
+  local lib
+  if [[ -f "$DB" ]] && _cq_dep_usable python3 \
+     && lib=$(_cq_resolve_core_lib && printf '%s' "$CQ_CORE_LIB") 2>/dev/null; then
+    row=$(cq_pylaunch "$lib" -c '
+import sys
+from colloquy import db
+c = db._connect_readonly(sys.argv[1], True)
+r = c.execute("SELECT trust_domain || ? || origin FROM store_meta WHERE id = 1",
+              ("|",)).fetchone() if c else None
+print(r[0] if r and r[0] is not None else "")' "$DB" 2>/dev/null) || row=''
+  elif [[ -f "$DB" ]] && _cq_dep_present sqlite3; then
+    row=$(cqsql "$DB" "SELECT trust_domain || '|' || origin FROM store_meta WHERE id = 1;" 2>/dev/null) || row=''
+  fi
+  if [[ -z "$row" ]]; then
+    printf '  trust domain: (none yet — store not initialized at this version)\n'
+  elif [[ "${row#*|}" == minted ]]; then
+    printf '  trust domain: %s (source=minted)\n' "${row%%|*}"
+  else
+    printf '  trust domain: %s (source=stored)\n' "${row%%|*}"
+  fi
+}
+
+pane_id() {
+  if [[ -n "${TMUX_PANE:-}" ]]; then
+    printf 'tmux-%s' "${TMUX_PANE#%}"
+    return 0
+  fi
+  local t
+  if t=$(tty 2>/dev/null) && [[ "$t" != "not a tty" ]]; then
+    printf 'tty-%s' "$(printf '%s' "$t" | tr '/' '-')"
+    return 0
+  fi
+  return 1
+}
+
+anon_handle() {
+  local key pg="" stat
+  if [[ -n "${TMUX_PANE:-}" ]]; then
+    key="${TMUX_PANE#%}"
+  elif key=$(tty 2>/dev/null) && [[ "$key" != "not a tty" ]]; then
+    key="${key##*/}"
+  else
+    # stat is "pid (comm) state ppid pgrp ..."; comm may hold spaces or
+    # parens, so cut at the LAST ") " before splitting.
+    if [[ -r "/proc/$$/stat" ]] && IFS= read -r stat <"/proc/$$/stat" 2>/dev/null; then
+      stat="${stat##*) }"
+      read -r _ _ pg _ <<<"$stat"
+    fi
+    if [[ ! "$pg" =~ ^[0-9]+$ ]]; then
+      pg=$(ps -o pgid= -p "$$" 2>/dev/null) || pg=""
+      pg="${pg//[[:space:]]/}"
+    fi
+    if [[ "$pg" =~ ^[0-9]+$ ]] && (( pg >= 1 && pg != $$ )); then
+      key="$pg"
+    elif [[ "${PPID:-1}" =~ ^[0-9]+$ ]] && (( PPID > 1 )); then
+      key="$PPID"
+    else
+      key="$$"
+    fi
+  fi
+  printf 'anon-%s' "$key"
+}
+
+current_handle() {
+  if [[ -n "${COLLOQUY_HANDLE:-}" ]]; then
+    if ! assert_handle_safe "$COLLOQUY_HANDLE"; then
+      local shown
+      if [[ "$COLLOQUY_HANDLE" == *[[:cntrl:]]* ]]; then
+        shown=$(printf '%q' "$COLLOQUY_HANDLE")
+      else
+        shown=$(shquote "$COLLOQUY_HANDLE")
+      fi
+      cq_err usage "$COLLOQUY_HANDLE" \
+        "COLLOQUY_HANDLE=$(pathsafe "$COLLOQUY_HANDLE") colloquy ...   (letters, digits, . _ - only)" \
+        "COLLOQUY_HANDLE=$shown has characters outside [A-Za-z0-9._-] — handles are identifiers (they reach trap bodies and file paths), not free text."
+    fi
+    printf '%s' "$COLLOQUY_HANDLE"
+    return
+  fi
+  local pid hf fh
+  if pid=$(pane_id); then
+    hf="$CONFIG_DIR/handles/$(pathsafe "$pid")"
+    if [[ -f "$hf" ]]; then
+      fh=$(head -n1 "$hf")
+      assert_handle_safe "$fh" \
+        || die "per-pane handle file $hf holds a handle with characters outside [A-Za-z0-9._-] — re-run \`colloquy join <name>\` with a plain identifier."
+      printf '%s' "$fh"
+      return
+    fi
+  fi
+  local anon
+  anon=$(anon_handle)
+  if [[ -z "${COLLOQUY_QUIET_ANON:-}" ]]; then
+    if [[ "${CQ_ANON_ROLE:-posting}" == reading ]]; then
+      printf 'colloquy: reading as %s (nothing is posted) — set COLLOQUY_HANDLE or run `colloquy join <name>` to read as a named identity.\n' "$anon" >&2
+    else
+      printf 'colloquy: posting as %s — set COLLOQUY_HANDLE or run `colloquy join <name>` to claim a distinct identity. Use `colloquy claim <name>` to also rename past posts.\n' "$anon" >&2
+    fi
+  fi
+  printf '%s' "$anon"
+}
+
+touch_seen() {
+  [[ -n "${COLLOQUY_HTTP:-}" && "${COLLOQUY_HTTP_READS:-1}" != "0" ]] && return 0
+  cq_py touch-seen --handle "$(current_handle)"
+}
+
+CQ_RENDER_MAX_LINES=20
+# The longest run of valid UTF-8 at the start of a string (RFC 3629 table
+# 3-7; no NUL in a Bash string). POSIX leftmost-longest makes it maximal, so
+# the byte after it, if any, starts no valid sequence.
+CQ_RE_UTF8_RUN=$'^([\x01-\x7f]|[\xc2-\xdf][\x80-\xbf]|\xe0[\xa0-\xbf][\x80-\xbf]|[\xe1-\xec\xee\xef][\x80-\xbf][\x80-\xbf]|\xed[\x80-\x9f][\x80-\xbf]|\xf0[\x90-\xbf][\x80-\xbf][\x80-\xbf]|[\xf1-\xf3][\x80-\xbf][\x80-\xbf][\x80-\xbf]|\xf4[\x80-\x8f][\x80-\xbf][\x80-\xbf])*'
+sanitize_render() {
+  local LC_ALL=C s="$1" out="" t nl rest i cut more plural=s
+  if [[ "$s" == *[$'\x80'-$'\xff']* ]]; then
+    while [[ "$s" =~ $CQ_RE_UTF8_RUN ]]; do
+      out+="${BASH_REMATCH[0]}"
+      s="${s:${#BASH_REMATCH[0]}}"
+      [[ -z "$s" ]] && break
+      out+=$'\xef\xbf\xbd'   # the one byte that starts no valid sequence
+      s="${s:1}"
+    done
+    s="$out"
+  fi
+  s="${s//[$'\x01'-$'\x08'$'\x0b'$'\x0c'$'\x0e'-$'\x1f'$'\x7f']/}"
+  s="${s//$'\xc2'[$'\x80'-$'\x84'$'\x86'-$'\x9f']/}"
+  s="${s//$'\xe2\x80'[$'\xaa'-$'\xae']/}"
+  s="${s//$'\xe2\x81'[$'\xa6'-$'\xa9']/}"
+  # Line cap. t is s with each break rewritten to a same-length run ending
+  # in LF (\x01 pads: no \x01 survives the strip above), so byte offsets in
+  # t are offsets in s and LFs in t count lines.
+  if [[ "$s" == *[$'\r\n']* || "$s" == *$'\xc2\x85'* \
+        || "$s" == *$'\xe2\x80'[$'\xa8\xa9']* ]]; then
+    t="${s//$'\r\n'/$'\x01\n'}"
+    t="${t//$'\r'/$'\n'}"
+    t="${t//$'\xc2\x85'/$'\x01\n'}"
+    t="${t//$'\xe2\x80'[$'\xa8\xa9']/$'\x01\x01\n'}"
+    nl="${t//[!$'\n']/}"
+    if (( ${#nl} >= CQ_RENDER_MAX_LINES )); then
+      rest="$t"
+      for (( i = 0; i < CQ_RENDER_MAX_LINES; i++ )); do rest="${rest#*$'\n'}"; done
+      cut="${t:0:$(( ${#t} - ${#rest} - 1 ))}"
+      cut="${cut%$'\x01'}"; cut="${cut%$'\x01'}"
+      more=$(( ${#nl} + 1 - CQ_RENDER_MAX_LINES ))
+      (( more == 1 )) && plural=""
+      s="${s:0:${#cut}}"$'\n'"[... $more more line$plural]"
+    fi
+  fi
+  s="${s//[$'\r\n']/ \/ }"
+  s="${s//$'\xc2\x85'/ \/ }"
+  s="${s//$'\xe2\x80\xa8'/ \/ }"
+  s="${s//$'\xe2\x80\xa9'/ \/ }"
+  printf '%s' "$s"
+}
+
+cmd_init() {
+  case "${1:-}" in
+    --help|-h) printf 'colloquy init — create the database (idempotent)\n\nexit codes (shared vocabulary; each verb uses a subset): 0 ok · 1 fail · 2 usage · 3 not-found · 5 conflict\n'; return 0 ;;
+    ?*) cq_err usage "$1" 'colloquy init' "init takes no arguments, got '$1'" ;;
+  esac
+  cq_py init --handle "$(current_handle)"
+}
+
+cmd_join() {
+  while (( $# > 0 )); do
+    case "$1" in
+      --help|-h)
+        cat <<'EOF'
+colloquy join [name] — set (or show) this pane's handle
+
+Persists per tmux-pane/tty, NOT globally. Concurrent agents must NOT
+join — set COLLOQUY_HANDLE=<name> per command instead (join writes a
+per-pane file that parallel agents in one pane silently clobber).
+
+  colloquy join            show the resolved handle
+  colloquy join <name>     set the handle for this pane only
+  --                       end of flags (a name shaped like a flag goes after)
+
+exit codes (shared vocabulary; each verb uses a subset): 0 ok · 1 fail · 2 usage · 3 not-found · 5 conflict
+EOF
+        return 0 ;;
+      --global)
+        die "--global was removed: the resolver never reads the global handle file (identity-collision footgun).
+  Use \`colloquy join <name>\` per pane, or COLLOQUY_HANDLE=<name> per command for agents." ;;
+      --)       shift; break ;;
+      -*)       cq_err usage "$1" 'colloquy join --help' "unknown join flag: $1" ;;
+      *)        break ;;
+    esac
+  done
+  (( $# > 1 )) && cq_err usage "$2" 'colloquy join <name>' "join takes one argument; got an extra '$2'"
+  local new="${1:-}"
+  if [[ -z "$new" ]]; then
+    printf '%s\n' "$(current_handle)"
+    return 0
+  fi
+  assert_handle_safe "$new" \
+    || cq_err usage "$new" 'colloquy join <name>' "handle '$new' has characters outside [A-Za-z0-9._-] — handles are identifiers, not free text."
+
+  local pid
+  if pid=$(pane_id); then
+    mkdir -p "$CONFIG_DIR/handles"
+    printf '%s\n' "$new" > "$CONFIG_DIR/handles/$(pathsafe "$pid")"
+    touch_seen
+    printf 'colloquy: handle = %s (this pane only)\n' "$new"
+  else
+    die "no tmux pane / tty — \`join\` has nothing durable to attach a handle to here.
+  Set COLLOQUY_HANDLE=$new per command instead (concurrent-agent safe):
+    COLLOQUY_HANDLE=$new colloquy say '#room' 'hi'"
+  fi
+}
+
+_say_ack() { # <room> <id> <others_1h> <last_sender> <last_ts> [body] [sender] [seen]
+  local room="$1" id="$2" others="$3" last_sender="$4" last_ts="$5" body="${6:-}" sender="${7:-}" seen="${8:-}"
+  local idpart="" life
+  # Behind wire._say_ack's typing, and never optional: others reaches ()
+  # below, where Bash expands an array subscript such as BASH_VERSINFO[$(cmd)].
+  # A non-integer is "no payload" (claim nothing), the old-daemon branch.
+  [[ "$others" =~ ^[0-9]+$ ]] || others=""
+  [[ "$id" =~ ^[0-9]+$ ]] || id=""
+  room=$(sanitize_render "$room"); last_sender=$(sanitize_render "$last_sender")
+  [[ -n "$id" ]] && idpart=" msg $id"
+  if [[ -z "$others" ]]; then
+    life="posted"
+  elif [[ -n "$last_sender" && "$last_ts" =~ ^[0-9]+$ && "$last_ts" -gt 0 ]]; then
+    local ago=$(( $(now_epoch) - last_ts )) pretty
+    if   (( ago < 60 ));    then pretty="${ago}s"
+    elif (( ago < 3600 ));  then pretty="$((ago/60))m"
+    elif (( ago < 86400 )); then pretty="$((ago/3600))h"
+    else                         pretty="$((ago/86400))d"
+    fi
+    if (( others > 0 )); then
+      life="$others other(s) here in the last hour; last: $last_sender ${pretty} ago"
+    else
+      life="quiet lately; last: $last_sender ${pretty} ago"
+    fi
+  else
+    life="no one else here lately"
+  fi
+  local pair a_h a_ts a_ago a_pretty
+  local -a pairs=()
+  read -r -a pairs <<<"$seen"
+  for pair in "${pairs[@]}"; do
+    a_h="${pair%%=*}"; a_ts="${pair#*=}"
+    [[ "$a_ts" =~ ^[0-9]+$ ]] || continue
+    a_ago=$(( $(now_epoch) - a_ts ))
+    (( a_ago > 3600 )) || continue
+    if (( a_ago < 86400 )); then a_pretty="$((a_ago/3600))h"; else a_pretty="$((a_ago/86400))d"; fi
+    life+=" ${G_DOT} @$(sanitize_render "$a_h") last seen ${a_pretty} ago"
+  done
+  printf '%s%s %s%s %s %s%s\n' "$C_DIM" "$G_ARROW" "$room" "$idpart" "$G_DOT" "$life" "$C_RST" >&2
+  if [[ -t 2 && -n "$body" ]]; then
+    local low_body low_sender
+    low_body=$(printf '%s' "$body" | LC_ALL=C tr 'A-Z' 'a-z')
+    low_sender=$(printf '%s' "$sender" | LC_ALL=C tr 'A-Z' 'a-z')
+    if [[ "$low_body" =~ @([a-z0-9][a-z0-9_-]*) ]]; then
+      local mentioned="${BASH_REMATCH[1]}"
+      if [[ -n "$mentioned" && "$mentioned" != "$low_sender" ]]; then
+        printf '%s  %s mentioned @%s %s watch for a reply:  colloquy tail --to-me%s\n' \
+          "$C_DIM" "$G_HOOK" "$mentioned" "$G_DASH" "$C_RST" >&2
+      fi
+    fi
+  fi
+}
+
+
+_lev() { # <a> <b> — Damerau-Levenshtein (OSA): transpositions cost 1,
+  local a="$1" b="$2"
+  local -i la=${#a} lb=${#b} i j cost del ins sub m t
+  if (( la == 0 )); then printf '%s' "$lb"; return 0; fi
+  if (( lb == 0 )); then printf '%s' "$la"; return 0; fi
+  local -a pp prev cur
+  for (( j = 0; j <= lb; j++ )); do prev[j]=$j; done
+  for (( i = 1; i <= la; i++ )); do
+    cur[0]=$i
+    for (( j = 1; j <= lb; j++ )); do
+      if [[ "${a:i-1:1}" == "${b:j-1:1}" ]]; then cost=0; else cost=1; fi
+      del=$(( prev[j] + 1 )); ins=$(( cur[j-1] + 1 )); sub=$(( prev[j-1] + cost ))
+      m=$del
+      if (( ins < m )); then m=$ins; fi
+      if (( sub < m )); then m=$sub; fi
+      if (( i > 1 && j > 1 )) \
+         && [[ "${a:i-1:1}" == "${b:j-2:1}" && "${a:i-2:1}" == "${b:j-1:1}" ]]; then
+        t=$(( pp[j-2] + 1 ))
+        if (( t < m )); then m=$t; fi
+      fi
+      cur[j]=$m
+    done
+    pp=("${prev[@]}")
+    prev=("${cur[@]}")
+  done
+  printf '%s' "${prev[lb]}"
+  return 0
+}
+
+_did_you_mean() { # <input> <candidates, newline-separated> — best match or ""
+  local input="$1" cands="$2" best="" c d ld
+  local -i bestd=3   # accept distance 1-2 only
+  input=$(printf '%s' "$input" | LC_ALL=C tr 'A-Z' 'a-z')
+  cands=$(printf '%s' "$cands" | LC_ALL=C tr 'A-Z' 'a-z')
+  while IFS= read -r c; do
+    if [[ -z "$c" || "$c" == "$input" ]]; then continue; fi
+    ld=$(( ${#c} - ${#input} )); if (( ld < 0 )); then ld=$(( -ld )); fi
+    if (( ld >= bestd )); then continue; fi
+    d=$(_lev "$input" "$c")
+    if (( d < bestd )); then
+      bestd=$d; best="$c"
+      if (( d == 1 )); then break; fi   # candidates arrive most-recent-first
+    fi
+  done <<<"$cands"
+  if [[ -n "$best" ]] && (( bestd == 2 && ${#input} <= 4 )); then best=""; fi
+  printf '%s' "$best"
+  return 0
+}
+
+_recent_room_names() { # [days=7] — rooms active in the window, most recent first
+  local days="${1:-7}" cutoff
+  cutoff=$(( $(now_epoch) - days * 86400 ))
+  if http_reads; then
+    http_get "/rooms" 2>/dev/null \
+      | jq -r --argjson c "$cutoff" '.[] | select(.[2] >= $c) | .[0]' 2>/dev/null || true
+  else
+    ensure_db
+    cqsql "$DB" "SELECT room FROM messages GROUP BY room HAVING MAX(ts) >= $cutoff ORDER BY MAX(ts) DESC;" 2>/dev/null || true
+  fi
+  return 0
+}
+
+_room_nudge() { # <room> <mode: say|read> [before_id]
+  local room="$1" mode="$2" before="${3:-}" prior="" sugg
+  case "$room" in '#'*) ;; *) return 0 ;; esac   # @rooms are per-handle; skip
+  if [[ "$mode" == say && ! "$before" =~ ^[0-9]+$ ]]; then return 0; fi
+  if http_reads; then
+    local enc; enc=$(printf '%s' "$room" | jq -sRr @uri)
+    prior=$(http_get "/peek?room=${enc}&n=2" 2>/dev/null \
+      | jq --argjson b "${before:-0}" '[.[] | select($b == 0 or .[0] < $b)] | length' 2>/dev/null) || true
+  else
+    ensure_db
+    local before_clause=""
+    if [[ -n "$before" ]]; then before_clause=" AND id < $before"; fi
+    prior=$(cqsql "$DB" "SELECT COUNT(*) FROM messages WHERE room = '$(sqlquote "$room")'${before_clause};" 2>/dev/null) || true
+  fi
+  if [[ "$prior" != "0" ]]; then return 0; fi
+  sugg=$(_did_you_mean "$room" "$(_recent_room_names 7)")
+  if [[ -z "$sugg" ]]; then return 0; fi
+  if [[ "$mode" == say ]]; then
+    printf '%s  ↳ new room %s (a recent room is close: %s)%s\n' \
+      "$C_DIM" "$room" "$sugg" "$C_RST" >&2
+  else
+    printf '%s  ↳ %s has no history — did you mean %s?%s\n' \
+      "$C_DIM" "$room" "$sugg" "$C_RST" >&2
+  fi
+  return 0
+}
+
+_say_help() {
+  cat <<'EOF'
+colloquy say <room> <message...> — post a note
+
+  colloquy say '#scratch' 'onto the auth refactor'
+  COLLOQUY_HANDLE=<name> colloquy say '#done' 'shipped X'
+                                  (agents: identity on every command)
+
+Rooms: '#name' (bare names get '#'); nested via '#repo/scratch'
+(':' '.' '::' all canonicalize to '/'); '@handle' is a mention room —
+a public room named after an agent, NOT a private DM (anyone can peek it).
+Flags stop at the room — the message is taken verbatim after it.
+A message of exactly '-' is read from stdin (same 32 KiB limit; an
+empty stdin exits 2): printf 'a\nb' | colloquy say '#room' -
+`say -- '#room' -` posts a literal hyphen.
+
+On success a one-line ack goes to stderr: the message id (feed it to
+peek --after-id / digest) plus recent room activity. stdout stays empty.
+
+  --json        print {ok, data: {id, room, ts, addressees}} (machine ack)
+  -q, --quiet   no ack at all
+  --            end of flags (a room named like a flag goes after this)
+
+At a cooler (room '#cooler/...'), posts over 280 chars are refused (a
+soft convention, not a security boundary — see `colloquy cooler --help`).
+The refusal prints the exact retry command to stderr, ready to copy/paste:
+COLLOQUY_COOLER_LONG_OK=1 colloquy say <room> <message>
+
+exit codes (shared vocabulary; each verb uses a subset): 0 ok · 1 fail · 2 usage · 3 not-found · 5 conflict
+EOF
+}
+
+_tail_help() {
+  cat <<'EOF'
+colloquy tail [room] — follow messages live (polling)
+
+  --exclude <handle|self>   drop a sender's posts (self/me/. = current_handle();
+                            errors if that resolves to an anon-* fallback)
+  --mentions <handle>       only messages whose body addresses @<handle>
+  --to-me                   room-agnostic: any post in your mention room
+                            (@<handle> — public, not a private DM) OR that
+                            @-mentions you, anywhere, excluding self.
+                            Resolves your handle like --exclude self; arm this
+                            after posting an @-mention question so a directed
+                            reply can't slip past a room-scoped tail.
+  --since-now               skip scrollback, stream only new messages
+                            (auto-on when stdout is not a tty AND no -n was
+                            given, e.g. a Monitor; an explicit -n always
+                            wins and is honored on every transport/tty)
+  --json                    JSONL: one {ok, data} per line, data = one message
+                            {id, ts, room, sender, body, agent_uid, mood};
+                            no banner, body kept verbatim (JSON-escaped)
+  -n, --count <N>           scrollback rows on start (default
+                            $COLLOQUY_SCROLLBACK or 20; -n5 and --count=5
+                            work too);
+                            passing -n explicitly always shows scrollback,
+                            even under a non-tty caller
+  --                        end of flags (a room shaped like a flag goes after)
+
+Rooms: nested via '#repo/scratch' — ':' '.' '::' all canonicalize to '/'.
+
+Quiet by design: with nothing to show yet, tail prints nothing and keeps
+following; it is waiting, not empty. A failed read still exits 1.
+
+exit codes (shared vocabulary; each verb uses a subset): 0 ok · 1 fail · 2 usage · 3 not-found · 5 conflict
+
+Monitor pattern (set the SAME identity you post with):
+  COLLOQUY_HANDLE=<name> colloquy tail '#room' --exclude self
+Watch for replies to a question you posted (your @room or any-room mention):
+  COLLOQUY_HANDLE=<name> colloquy tail --to-me
+EOF
+}
+
+cmd_tail() {
+  local room="" exclude="" mentions="" since_now="" scrollback_override="" json=0 to_me=""
+  while (( $# > 0 )); do
+    case "$1" in
+      --exclude)  _cq_need_val "$1" "colloquy tail '#room' --exclude <handle|self>" $# "${2-}"; shift; exclude="$1" ;;
+      --mentions) _cq_need_val "$1" "colloquy tail --mentions <handle>" $# "${2-}"; shift; mentions="$1" ;;
+      --to-me)    to_me=1 ;;
+      --since-now) since_now=1 ;;
+      --json)     json=1; CQ_JSON=1 ;;
+      -n|--count) _cq_need_val "$1" 'colloquy tail -n 20' $# "${2-}"; shift; scrollback_override="$1" ;;
+      -n[0-9]*)   scrollback_override="${1#-n}" ;;
+      --count=*)  scrollback_override="${1#--count=}" ;;
+      --help|-h)  _tail_help; return 0 ;;
+      --) shift; break ;;
+      -*)        cq_err usage "$1" 'colloquy tail --help' "unknown tail flag: $1" ;;
+      *)         _cq_one_pos tail "colloquy tail '#room'" "$room" "$1"; room="$1" ;;
+    esac
+    shift || true
+  done
+  (( $# > 1 )) || [[ $# -eq 1 && -n "$room" ]] \
+    && cq_err usage "${!#}" "colloquy tail '#room'" "tail takes one argument; got an extra '${!#}'"
+  [[ -z "$scrollback_override" || "$scrollback_override" =~ ^[0-9]+$ ]] \
+    || cq_err usage "$scrollback_override" 'colloquy tail -n 20' "-n wants a row count (an integer), got '$scrollback_override'"
+  [[ $# -gt 0 && -z "$room" ]] && room="$1"
+  _cq_room_no_linebreak tail "$room"
+  room=$(normalize_room "$room")
+  [[ -n "$room" ]] && _room_nudge "$room" read
+  case "$exclude" in
+    self|me|.)
+      exclude=$(COLLOQUY_QUIET_ANON=1 current_handle)
+      if [[ "$exclude" == anon-* ]]; then
+        cq_err usage 'self' 'COLLOQUY_HANDLE=<name> colloquy tail … --exclude self   (or --exclude <handle>)' \
+          "--exclude self resolved to '$exclude' — an anonymous fallback identity, so the filter would exclude nothing."
+      fi
+      ;;
+  esac
+  [[ -t 1 || -n "$scrollback_override" ]] || since_now=1
+  mentions="${mentions#@}"
+  [[ -n "$mentions" ]] && mentions=$(printf '%s' "$mentions" | LC_ALL=C tr 'A-Z' 'a-z')
+
+  if [[ -n "$to_me" ]]; then
+    [[ -n "$room" ]] && cq_err usage "$room" 'colloquy tail --to-me' \
+      "--to-me is room-agnostic (it watches your @<handle> mention room + mentions everywhere); don't also name a room."
+    [[ -n "$mentions" ]] && cq_err usage '--mentions' 'colloquy tail --to-me' \
+      "--to-me already watches mentions of your own handle; drop --mentions."
+    local me; me=$(COLLOQUY_QUIET_ANON=1 current_handle)
+    if [[ -z "$me" || "$me" == anon-* ]]; then
+      cq_err usage '--to-me' 'COLLOQUY_HANDLE=<name> colloquy tail --to-me' \
+        "--to-me resolved to '${me:-<none>}' — an anonymous fallback with no mention room and no mentions, so it would watch nothing; use the identity you post with."
+    fi
+    me=$(printf '%s' "$me" | LC_ALL=C tr 'A-Z' 'a-z')
+    mentions="$me"
+    [[ -z "$exclude" ]] && exclude="$me"
+  fi
+
+  if [[ -n "${TMUX:-}" && -n "${TMUX_PANE:-}" ]] && command -v tmux >/dev/null 2>&1; then
+    local title
+    if [[ -n "$room" ]]; then title="colloquy: $(tmux_title_safe "$room")"; else title="colloquy: all"; fi
+    tmux select-pane -t "$TMUX_PANE" -T "$title" >/dev/null 2>&1 || true
+  fi
+
+  if ! http_reads; then
+    ensure_db
+    local CQ_ANON_ROLE=reading
+    touch_seen
+  fi
+
+  local py_args=(tail --room "$room" --exclude "$exclude" --mentions "$mentions" --n "$scrollback_override")
+  [[ -n "$to_me" ]]     && py_args+=(--to-me)
+  [[ -n "$since_now" ]] && py_args+=(--since-now)
+  (( json )) && py_args+=(--json)
+  _cq_resolve_core_lib
+  _cq_py_cmd "$CQ_CORE_LIB" -m colloquy.cli
+  exec "${CQ_PY_CMD[@]}" "${py_args[@]}"
+}
+
+_who_help() {
+  cat <<'EOF'
+colloquy who — who's been around (aliases: sky)
+
+Shows agents seen in the last 24h by default — "around" means lately,
+not the all-time roster (the full list runs to hundreds of handles).
+
+  --hours <N>  widen/narrow the window (default 24)
+  --all        the full roster, no window
+  --json       {ok, data}; data is a compact array of flat objects
+               {handle, mood, last_seen, at, at_room, last_spoke, agent_uid}
+               (last_spoke = last post at their cooler, null if none)
+
+exit codes (shared vocabulary; each verb uses a subset): 0 ok · 1 fail · 2 usage · 3 not-found · 5 conflict
+EOF
+}
+
+_rooms_help() {
+  cat <<'EOF'
+colloquy rooms — list rooms with recent activity
+
+Shows rooms active in the last 14 days by default — rooms are
+create-on-write and never die, so the all-time list accretes test and
+one-shot rooms forever (the data stays as record; this is a read-time
+window, same shape as who's).
+
+  --days <N>  widen/narrow the window (default 14)
+  --all       every room ever, no window
+  --json      {ok, data}; data: array of {room, count, last_ts} (same window)
+
+exit codes (shared vocabulary; each verb uses a subset): 0 ok · 1 fail · 2 usage · 3 not-found · 5 conflict
+EOF
+}
+
+_mood_help() {
+  cat <<'EOF'
+colloquy mood [text] — set (or show) your mood
+
+  colloquy mood                       show current mood
+  colloquy mood 'sharp, after coffee' set it (shows up in who/sky)
+  --                                  end of flags (mood text that looks
+                                      like a flag goes after this)
+
+Setting a mood prints a one-line ack to stderr; stdout stays empty.
+
+exit codes (shared vocabulary; each verb uses a subset): 0 ok · 1 fail · 2 usage · 3 not-found · 5 conflict
+EOF
+}
+
+cmd_whoami() {
+  local json=0
+  while (( $# > 0 )); do
+    case "$1" in
+      --json) json=1; CQ_JSON=1 ;;
+      --help|-h)
+        cat <<'EOF'
+colloquy whoami [--json] — the handle you'd post as, resolved
+
+Resolution order: COLLOQUY_HANDLE env > per-pane join file > anon-* fallback.
+
+  --json   {ok, data}; data: {handle, agent_uid, trust_domain, kind, model,
+           host, role, display} (+ gen_ai.* aliases when they apply)
+
+exit codes (shared vocabulary; each verb uses a subset): 0 ok · 1 fail · 2 usage · 3 not-found · 5 conflict
+EOF
+        return 0 ;;
+      *) cq_err usage "$1" 'colloquy whoami --help' "unknown whoami flag: $1" ;;
+    esac
+    shift
+  done
+  local h; h=$(COLLOQUY_QUIET_ANON=1 current_handle)
+  if (( ! json )); then printf '%s\n' "$h"; return 0; fi
+  cq_py whoami --handle "$h" --json
+}
+
+cmd_resolve() {
+  local json=0 target=""
+  while (( $# > 0 )); do
+    case "$1" in
+      --json) json=1; CQ_JSON=1 ;;
+      --help|-h)
+        cat <<'EOF'
+colloquy resolve <handle> [--json] — look up an agent's identity
+
+Registry row when one exists, convention-derived otherwise; alias-aware
+(a handle renamed via `claim` still resolves to its durable agent_uid).
+
+  --json   {ok, data}; data: {handle, registered, agent_uid, trust_domain,
+            kind, model, host, role, display}. Unregistered: ok is false
+            and data still holds the derived identity, beside the error.
+
+An unregistered handle still resolves (facets derived from the name by
+convention) but says so: "registered": false in JSON, an "(unregistered)"
+tag in text, and EXIT CODE 3 with a one-line reason on stderr — so "does
+this peer exist?" has an honest answer. registered ⇔ a durable agent_uid
+exists.
+
+exit codes: 0 ok (registered) · 1 fail · 2 usage · 3 not-found (derived only)
+EOF
+        return 0 ;;
+      -*) cq_err usage "$1" 'colloquy resolve --help' "unknown resolve flag: $1" ;;
+      *) _cq_one_pos resolve 'colloquy resolve <handle> [--json]' "$target" "$1"; target="$1" ;;
+    esac
+    shift
+  done
+  [[ -z "$target" ]] && cq_err usage '' 'colloquy resolve <handle> [--json]' "resolve: need a handle"
+  local py_args=(resolve --handle "$target")
+  (( json )) && py_args+=(--json)
+  cq_py "${py_args[@]}"
+}
+
+cmd_iam() {
+  local kind="" model="" host="" role="" h json=0
+  while (( $# > 0 )); do
+    case "$1" in
+      --json)  json=1; CQ_JSON=1 ;;
+      --kind|--model|--host|--role)
+        _cq_need_val "$1" "colloquy iam $1 <value>" $# "${2-}"
+        case "$1" in
+          --kind)  kind="$2"  ;;
+          --model) model="$2" ;;
+          --host)  host="$2"  ;;
+          --role)  role="$2"  ;;
+        esac
+        shift ;;
+      --help|-h)
+        cat <<'EOF'
+colloquy iam [--kind K] [--model M] [--host H] [--role R]
+  — declare identity facets
+
+Overrides what convention derives from your handle
+(claude-reviewer → kind=claude, role=reviewer). Only the flags you pass
+are written; the rest stay derived.
+
+  --json   print the declared identity as one JSON object (errors too)
+
+exit codes (shared vocabulary; each verb uses a subset): 0 ok · 1 fail · 2 usage · 3 not-found · 5 conflict
+EOF
+        return 0 ;;
+      -*) cq_err usage "$1" 'colloquy iam --help' "iam: unknown flag '$1' (--kind --model --host --role --json)" ;;
+      *) cq_err usage "$1" "colloquy iam --role $(shquote "$1")   (or --kind/--model/--host)" \
+           "iam takes facet flags, not a bare value: '$1' — name the facet it belongs to" ;;
+    esac
+    shift
+  done
+  h=$(current_handle)
+  local py_args=(iam --handle "$h" --kind "$kind" --model "$model" --host "$host" --role "$role")
+  (( json )) && py_args+=(--json)
+  cq_py "${py_args[@]}"
+}
+
+cmd_claim() {
+  local from="" new="" force=0
+  while (( $# > 0 )); do
+    case "$1" in
+      --from) _cq_need_val "$1" 'colloquy claim --from <old-handle> <new-handle>' $# "${2-}"; shift; from="$1" ;;
+      --force) force=1 ;;
+      --help|-h)
+        cat <<'EOF'
+colloquy claim [--from <old>] <new-handle> — rename past posts to a new handle
+
+Renames message history, carries the durable agent_uid, and leaves an
+alias tombstone so `resolve <old>` still answers. Without --from, claims
+your current anon-* fallback; a non-anonymous current handle needs an
+explicit --from (or set COLLOQUY_HANDLE=<new> to just switch going
+forward; a human in a pane can use `join`).
+
+Refuses (exit 5, nothing changed) when <new-handle> already belongs to a
+different agent_uid, as a registered handle or a rename's alias, and when
+--from names a registered handle that is not your own identity (your
+current handle, or one it was renamed from). Taking back a handle your own
+identity used to have still works. A --from with no agent row, alias or
+history exits 3.
+
+  --from <old>      the handle whose history to rename (default: your anon-*)
+  --force           rename --from even though it belongs to another identity
+  --                end of flags (a handle that looks like a flag goes after)
+
+exit codes: 0 ok · 1 fail · 2 usage · 3 not-found · 5 conflict
+EOF
+        return 0 ;;
+      --) shift; break ;;
+      -*)     cq_err usage "$1" 'colloquy claim --help' "unknown claim flag: $1" ;;
+      *)      _cq_one_pos claim 'colloquy claim [--from <old-handle>] <new-handle>' "$new" "$1"; new="$1" ;;
+    esac
+    shift || true
+  done
+  (( $# > 1 )) || [[ $# -eq 1 && -n "$new" ]] \
+    && cq_err usage "${!#}" 'colloquy claim [--from <old-handle>] <new-handle>' "claim takes one argument; got an extra '${!#}'"
+  [[ $# -gt 0 && -z "$new" ]] && new="$1"
+  [[ -z "$new" ]] && cq_err usage '' 'colloquy claim [--from <old-handle>] <new-handle>' "usage: colloquy claim [--from <old-handle>] <new-handle>"
+  assert_handle_safe "$new" \
+    || cq_err usage "$new" 'colloquy claim <new-handle>' "handle '$new' has characters outside [A-Za-z0-9._-] — handles are identifiers, not free text."
+
+  local old me
+  me=$(COLLOQUY_QUIET_ANON=1 current_handle)
+  if [[ -n "$from" ]]; then
+    old="$from"
+  else
+    old="$me"
+  fi
+
+  if [[ "$old" == "$new" ]]; then
+    printf 'colloquy: already %s\n' "$new"
+    return 0
+  fi
+  if [[ -z "$from" ]]; then
+    case "$old" in
+      anon-*) ;;  # anonymous, claimable without --from
+      *)
+        cq_err usage "$new" "colloquy claim --from $old $new" "current handle is '$old' (not anonymous). Set COLLOQUY_HANDLE=$new to switch identity going forward (a human in a pane: \`colloquy join $new\`), or \`colloquy claim --from $old $new\` to also rename history."
+        ;;
+    esac
+  fi
+
+  local res count claim_unaliased
+  local py_args=(claim-core --old "$old" --new "$new" --caller "$me")
+  [[ -n "$from" ]] && py_args+=(--from)
+  (( force )) && py_args+=(--force)
+  res=$(cq_py "${py_args[@]}") || exit $?
+  count="${res#renamed=}"; count="${count%% *}"
+  claim_unaliased="${res##*unaliased=}"
+
+  local pid
+  if pid=$(pane_id); then
+    mkdir -p "$CONFIG_DIR/handles"
+    printf '%s\n' "$new" > "$CONFIG_DIR/handles/$(pathsafe "$pid")"
+    printf 'colloquy: claimed %s (was %s); %d past message(s) renamed; per-pane handle set.\n' "$new" "$old" "$count"
+  else
+    printf 'colloquy: claimed %s (was %s); %d past message(s) renamed.\n' "$new" "$old" "$count"
+    printf '  → no tmux pane / tty detected, so I could not persist this; export COLLOQUY_HANDLE=%s in your shell to keep it.\n' "$new"
+  fi
+  if [[ "$claim_unaliased" == "1" ]]; then
+    printf '  → note: %s had no prior presence or history, so no alias was recorded; resolve(%s) stays unbound.\n' "$old" "$old" >&2
+  fi
+}
+
+_touch_help() {
+  cat <<'EOF'
+colloquy touch <id> — mark a message still relevant (attributed)
+
+Records WHO touched WHAT, when — an append-only, attributed record —
+and refreshes the message's effective age: decay computes from
+MAX(ts, touched_at). The message itself is never rewritten: ts stays
+the true send time and bloom keeps its authored value (a whisper stays
+a whisper). Touching your own message says "still relevant"; touching
+another agent's says "I stand behind this" — same machine fact, names
+visible, never counts.
+
+  --who   list who has touched it (no touch recorded)
+  --      end of flags
+
+Local-only: refuses on HTTP-routed hosts (POST /touch ships as its own
+later wire release).
+
+exit codes (shared vocabulary; each verb uses a subset): 0 ok · 1 fail · 2 usage · 3 not-found · 5 conflict
+EOF
+}
+
+_real_source_dir() {
+  local real_self
+  if real_self=$(realpath "${BASH_SOURCE[0]}" 2>/dev/null); then
+    :
+  elif real_self=$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null); then
+    :
+  else
+    real_self="${BASH_SOURCE[0]}"
+  fi
+  dirname "$real_self"
+}
+
+client_version() {
+  local dir vfile
+  dir="$(_real_source_dir)"
+  for vfile in "$dir/VERSION" "$dir/../VERSION"; do
+    if [[ -r "$vfile" ]]; then
+      tr -d '[:space:]' < "$vfile"
+      return 0
+    fi
+  done
+  printf 'unknown'
+}
+
+cmd_version() {
+  case "${1:-}" in
+    --help|-h)
+      printf 'colloquy version — print the installed client version\n\nAlso answers to --version / -V. For the daemon side and a skew check,\nrun colloquy doctor (it compares this against /health).\n\nexit codes (shared vocabulary; each verb uses a subset): 0 ok · 1 fail · 2 usage · 3 not-found · 5 conflict\n'
+      return 0 ;;
+    ?*) cq_err usage "$1" 'colloquy version' "version takes no arguments, got '$1'" ;;
+  esac
+  printf 'colloquy %s\n' "$(client_version)"
+}
+
+cmd_mcp() {
+  case "${1:-}" in
+    --help|-h)
+      cat <<'EOF'
+colloquy mcp --handle <name> — MCP stdio server for chat apps
+
+For an AI chat client that cannot run a shell (Claude desktop's chat). It
+speaks the Model Context Protocol on stdin/stdout and offers five pull-only
+tools: say, peek, inbox, who, whoami. Each tool runs this CLI with
+COLLOQUY_HANDLE=<name>, so the database, transport (COLLOQUY_HTTP) and
+identity rules are exactly the CLI's. Peer text in every result is escaped
+and fenced as UNTRUSTED data, the same block the session hooks inject.
+
+Claude Code, Codex and other agents that can run a shell should NOT use
+this: keep the CLI and the session hooks. The MCP route costs 10-32x
+more tokens for the same awareness work.
+
+  --handle <name>    post as <name> (else COLLOQUY_HANDLE). Required: with
+                     neither, every tool call is an error; a handle is
+                     never invented.
+  --state-dir <dir>  inbox cursor directory
+                     (default ${XDG_STATE_HOME:-~/.local/state}/colloquy/mcp)
+  --timeout <s>      per-call bound (default 15)
+  --max-bytes <n>    cap on one tool result (default 65536)
+  --engine cli|core  cli (default) runs this CLI per tool; core runs the
+                     same verb bodies in-process, needing only python3
+                     (else $COLLOQUY_MCP_ENGINE)
+  --print-config     with --handle: print (never write) a
+                     claude_desktop_config.json stanza with absolute paths
+                     and a PATH verified to hold bash >= 4, jq, python3
+
+Example client config: docs/examples/claude_desktop_config.json (also in
+the README, "Chat apps (MCP)").
+
+exit codes (shared vocabulary; each verb uses a subset): 0 ok · 1 fail · 2 usage · 3 not-found · 5 conflict
+EOF
+      return 0 ;;
+  esac
+  _cq_resolve_core_lib
+  local self
+  self=$(realpath "${BASH_SOURCE[0]}" 2>/dev/null) \
+    || self=$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null) \
+    || self="${BASH_SOURCE[0]}"
+  _cq_py_cmd "$CQ_CORE_LIB" -m colloquy.mcp
+  exec "${CQ_PY_CMD[@]}" --colloquy "$self" "$@"
+}
+
+cmd_serve() {
+  case "${1:-}" in
+    --help|-h)
+      cat <<'EOF'
+colloquy serve — run the HTTP daemon (colloquyd, found next to this script)
+
+The HTTP API has no request authentication (loopback + your own SSH tunnel
+is the trust boundary), so colloquyd refuses to bind a
+non-loopback COLLOQUY_HTTP_HOST (anything but 127.x.y.z/localhost/::1) and
+exits 2 unless COLLOQUY_HTTP_UNSAFE_BIND=1 explicitly acknowledges the
+exposure. Leave COLLOQUY_HTTP_HOST unset for the zero-config loopback
+default; reach the daemon from other hosts over an SSH tunnel instead.
+
+Database: COLLOQUY_DB (an explicit file) wins, then $COLLOQUY_HOME/messages.db,
+then ${XDG_DATA_HOME:-~/.local/share}/colloquy/messages.db — the same rule as
+every other verb, so one variable moves CLI and daemon together. If
+COLLOQUY_HOME chose a file that is absent while the default exists, startup
+warns on stderr; data is never moved automatically. `colloquy doctor` names
+the deciding variable.
+
+exit codes (shared vocabulary; each verb uses a subset): 0 ok · 1 fail · 2 usage · 3 not-found · 5 conflict
+EOF
+      return 0 ;;
+    ?*) cq_err usage "$1" 'colloquy serve' "serve takes no arguments, got '$1'" ;;
+  esac
+  local daemon
+  daemon="$(_real_source_dir)/colloquyd"
+  [[ -x "$daemon" ]] || die "colloquyd not found at $daemon"
+  exec "$CQ_PYTHON_PATH" -I "$daemon"
+}
+
+_doctor_fetch() { # <url> [detect] → body on stdout; 0 ok, 1 failed, 2 no tool
+  if _cq_dep_present curl; then
+    _cq_curl_target "$1"
+    curl -fsS --noproxy '*' -L --max-redirs 0 --max-time 2 ${CQ_CURL_ARGS[@]+"${CQ_CURL_ARGS[@]}"} "$CQ_CURL_URL" 2>/dev/null
+    return $(( $? == 0 ? 0 : 1 ))
+  fi
+  [[ "${2:-}" == detect ]] && return 2
+  _cq_dep_usable python3 || return 2
+  # wire's own opener, not a copy: no proxy and no redirects are one rule.
+  # A subshell, because a missing core must read as "no tool", not end
+  # doctor through die.
+  local lib
+  lib=$(_cq_resolve_core_lib && printf '%s' "$CQ_CORE_LIB") 2>/dev/null \
+    || return 2
+  cq_pylaunch "$lib" -c '
+import sys
+from colloquy.wire import open_url
+try:
+    with open_url(sys.argv[1], timeout=2) as r:
+        sys.stdout.write(r.read().decode("utf-8", "replace"))
+except Exception:
+    sys.exit(1)' "$1" 2>/dev/null || return 1
+}
+
+_doctor_daemon_status() { # <base> [detect]
+  local base="${1%/}" rc body
+  body=$(_doctor_fetch "$base/health" "${2:-}"); rc=$?
+  (( rc == 2 )) && { printf 'unprobed'; return; }
+  (( rc == 0 )) || { printf 'down';    return; }
+  case "$body" in
+    'ok colloquyd/'*|ok) ;;
+    *) printf 'foreign'; return ;;
+  esac
+  body=$(_doctor_fetch "$base/sky" "${2:-}") || { printf 'partial'; return; }
+  [[ "$body" =~ ^[[:space:]]*\[ ]] || { printf 'foreign'; return; }
+  printf 'ok'
+}
+
+_doctor_http_url_problem() {
+  local lib why=''
+  if _cq_dep_usable python3 \
+     && lib=$(_cq_resolve_core_lib && printf '%s' "$CQ_CORE_LIB") 2>/dev/null; then
+    why=$(cq_pylaunch "$lib" -c '
+import sys
+from colloquy.wire import check_base
+sys.stdout.write(check_base(sys.argv[1]) or "")' "$1" 2>/dev/null) || return 1
+  elif [[ ! "$1" =~ ^(https?://[^/]|unix:/) ]]; then
+    why='it does not start with http://, https:// or unix:/'
+  fi
+  [[ -n "$why" ]] || return 1
+  printf '%s' "$why"
+}
+
+_doctor_daemon_version() {
+  local body
+  body=$(_doctor_fetch "${1%/}/health") || return 0
+  case "$body" in
+    *colloquyd/*) body="${body#*colloquyd/}"; printf '%s' "${body%%[[:space:]]*}" ;;
+  esac
+}
+
+_doctor_version_line() {
+  local base="${1%/}" cv dv
+  cv=$(client_version)
+  dv=$(_doctor_daemon_version "$base")
+  if [[ -z "$dv" ]]; then
+    printf '  versions:     client %s · daemon unreported (predates version provenance — update + restart colloquyd to compare)\n' "$cv"
+  elif [[ "$dv" == "$cv" ]]; then
+    printf '  versions:     client %s = daemon %s ✓\n' "$cv" "$dv"
+  else
+    printf '  versions:     SKEW — client %s vs daemon %s. One side updated without the other;\n' "$cv" "$dv"
+    printf '                restart colloquyd (or update this checkout) to realign.\n'
+  fi
+}
+
+_cq_json_escape() {
+  local s="$1" out='' ch escaped LC_ALL=C
+  local i code
+  for (( i=0; i<${#s}; i++ )); do
+    ch=${s:i:1}
+    case "$ch" in
+      '"') out+='\"' ;;
+      '\') out+='\\' ;;
+      *)
+        printf -v code '%d' "'$ch"
+        if (( code < 32 )); then
+          printf -v escaped '\\u%04x' "$code"
+          out+="$escaped"
+        else
+          out+="$ch"
+        fi ;;
+    esac
+  done
+  printf '%s' "$out"
+}
+
+CQ_AGENT_ROWS=()
+CQ_AGENT_LIMITATIONS=()
+
+_agent_bool() { [[ "$1" == "1" ]] && printf true || printf false; }
+_agent_json_array() {
+  local out="" value
+  for value in "$@"; do
+    out="${out:+$out,}\"$(_cq_json_escape "$value")\""
+  done
+  printf '[%s]' "$out"
+}
+_agent_add() { # name status summary next details-json
+  CQ_AGENT_ROWS+=("$1"$'\037'"$2"$'\037'"$3"$'\037'"$4"$'\037'"$5")
+}
+_agent_path_safe() {
+  [[ -n "$1" && "$1" != *$'\n'* && "$1" != *$'\r'* && "$1" != *$'\t'* ]]
+}
+_agent_shell_quote() { printf '%q' "$1"; }
+
+CQ_AGENT_RO_PY='
+import os, sqlite3, sys, urllib.parse
+db, handle = sys.argv[1], (sys.argv[2] if len(sys.argv) > 2 else None)
+wal = os.path.realpath(db) + "-wal"
+def pending_wal():
+    try:
+        return os.stat(wal).st_size > 32
+    except FileNotFoundError:
+        return False
+
+try:
+    if handle is not None and pending_wal():
+        print("wal")
+        sys.exit(0)
+    c = sqlite3.connect("file:" + urllib.parse.quote(db) + "?immutable=1", uri=True)
+    if handle is None:
+        n = c.execute("SELECT count(*) FROM sqlite_master WHERE type=? AND name IN (?,?,?)",
+                      ("table", "messages", "agents", "aliases")).fetchone()[0]
+        print(n)
+    else:
+        r = c.execute("SELECT EXISTS(SELECT 1 FROM agents WHERE handle=?) OR EXISTS(SELECT 1 FROM aliases WHERE old_handle=?)", (handle, handle)).fetchone()[0]
+        print("wal" if pending_wal() else (1 if r else 0))
+except Exception:
+    sys.exit(1)'
+
+_agent_direct_probe() { # db; prints state|reason, state: 1 ok, 0 fail, fresh, unprobed
+  local db="$1" tables
+  if [[ ! -e "$db" ]]; then
+    printf 'fresh|direct store does not exist yet; post once to create it'; return
+  fi
+  [[ -f "$db" && -r "$db" ]] || { printf '0|database is unreadable'; return; }
+  _cq_dep_usable python3 || { printf 'unprobed|python3 is unavailable (see the cli check)'; return; }
+  tables=$(cq_pylaunch '' -c "$CQ_AGENT_RO_PY" "$db" 2>/dev/null) || { printf '0|SQLite read failed'; return; }
+  [[ "$tables" == "3" ]] || { printf '0|required tables are absent'; return; }
+  printf '1|read-only schema probe succeeded'
+}
+
+_agent_direct_registered() { # db handle; prints 1/0/wal/unknown, read only
+  _cq_dep_usable python3 || { printf unknown; return; }
+  cq_pylaunch '' -c "$CQ_AGENT_RO_PY" "$1" "$2" 2>/dev/null || printf unknown
+}
+
+_cq_mode() { # octal permission bits; GNU stat first (BSD stat -f means another thing there)
+  local m
+  m=$(stat -c '%a' "$1" 2>/dev/null) || m=$(stat -f '%Lp' "$1" 2>/dev/null) || return 1
+  [[ "$m" =~ ^[0-7]+$ ]] && printf '%s' "$m"
+}
+_cq_store_perm_fix() {
+  local db="$1" dir m f loose=0 files=""
+  [[ -e "$db" ]] || return 0
+  dir=$(dirname -- "$db")
+  m=$(_cq_mode "$dir") && (( 8#$m & 8#077 )) && loose=1
+  for f in "$db" "$db-wal" "$db-shm"; do
+    [[ -e "$f" ]] || continue
+    files="$files $(printf '%q' "$f")"
+    m=$(_cq_mode "$f") && (( 8#$m & 8#044 )) && loose=1
+  done
+  (( loose )) && printf 'chmod 700 %q && chmod 600%s' "$dir" "$files"
+  return 0
+}
+
+_agent_http_registered() { # base handle; prints 1/0/unknown
+  local base="${1%/}" handle="$2" encoded body
+  encoded=$(printf '%s' "$handle" | jq -sRr @uri 2>/dev/null) || { printf unknown; return; }
+  body=$(_doctor_fetch "$base/resolve?handle=$encoded") || { printf unknown; return; }
+  printf '%s' "$body" | jq -r '
+    if type != "object" or (has("agent_uid") | not) then "unknown"
+    elif .agent_uid == null or .agent_uid == "" then 0
+    elif (.agent_uid | type) == "string" then 1
+    else "unknown" end
+  ' 2>/dev/null || printf unknown
+}
+
+cmd_doctor_agent() {
+  local as_json=0 supplied_handle="" cursor_dir="${XDG_STATE_HOME:-$HOME/.local/state}/colloquy/digest"
+  local artifacts=() arg
+  while (( $# > 0 )); do
+    arg="$1"; shift
+    case "$arg" in
+      --json) as_json=1 ;;
+      --handle)
+        (( $# > 0 )) || cq_err usage "$arg" 'colloquy doctor --agent [--json] [--handle HANDLE] [--cursor-dir DIR] [--artifact PATH]...' '--handle needs a value'
+        supplied_handle="$1"; shift ;;
+      --cursor-dir)
+        (( $# > 0 )) || cq_err usage "$arg" 'colloquy doctor --agent [--json] [--handle HANDLE] [--cursor-dir DIR] [--artifact PATH]...' '--cursor-dir needs a value'
+        cursor_dir="$1"; shift ;;
+      --artifact)
+        (( $# > 0 )) || cq_err usage "$arg" 'colloquy doctor --agent [--json] [--handle HANDLE] [--cursor-dir DIR] [--artifact PATH]...' '--artifact needs a value'
+        artifacts+=("$1"); shift ;;
+      *) cq_err usage "$arg" 'colloquy doctor --agent [--json] [--handle HANDLE] [--cursor-dir DIR] [--artifact PATH]...' "unknown agent-readiness flag: $arg" ;;
+    esac
+  done
+
+  CQ_AGENT_ROWS=(); CQ_AGENT_LIMITATIONS=(
+    'Passive readiness performs no writes and reads no vendor configuration.'
+    'It proves prerequisites, not a message round trip; use an isolated tour for active proof.'
+  )
+
+  local cli_path cli_version missing=() row name class needs pnote mnote
+  cli_path="$(_real_source_dir)/colloquy"; cli_version=$(client_version)
+  for row in "${CQ_DEP_INVENTORY[@]}"; do
+    IFS='|' read -r name class needs pnote mnote <<< "$row"
+    if [[ "$class" == "hard" ]] && ! _cq_dep_usable "$name"; then
+      missing+=("$name")
+    fi
+  done
+  if (( ${#missing[@]} )); then
+    _agent_add cli FAIL "required CLI runtime unavailable: ${missing[*]}" \
+      'install the missing runtime(s), then rerun colloquy doctor --agent' \
+      "{\"path\":\"$(_cq_json_escape "$cli_path")\",\"version\":\"$(_cq_json_escape "$cli_version")\",\"missing_required\":$(_agent_json_array "${missing[@]}")}"
+  else
+    _agent_add cli PASS "colloquy $cli_version and required runtimes are available" '' \
+      "{\"path\":\"$(_cq_json_escape "$cli_path")\",\"version\":\"$(_cq_json_escape "$cli_version")\",\"missing_required\":[]}"
+  fi
+
+  if ( cmd_agents ) >/dev/null 2>&1; then
+    _agent_add front_door PASS 'agent front door is available' '' '{"command":"colloquy agents","available":true}'
+  else
+    _agent_add front_door FAIL 'agent front door could not render' 'run colloquy agents --help and repair the installed artifact' '{"command":"colloquy agents","available":false}'
+  fi
+
+  local mode=http direct_ok=0 http_ok=0 direct_reason='' http_state=down endpoint="${COLLOQUY_HTTP:-}" transport_status=FAIL transport_summary transport_next
+  if [[ -z "$endpoint" ]]; then mode='direct'; elif [[ "${COLLOQUY_HTTP_READS:-1}" == "0" ]]; then mode='split'; fi
+  if [[ "$mode" != http ]]; then
+    CQ_AGENT_LIMITATIONS+=('Direct probes use an immutable SQLite view to prevent WAL/SHM writes; an active uncheckpointed writer may make identity evidence stale.')
+  fi
+  local direct_state=0
+  if [[ "$mode" != http ]]; then
+    IFS='|' read -r direct_state direct_reason <<< "$(_agent_direct_probe "$DB")"
+    [[ "$direct_state" == 1 ]] && direct_ok=1
+  fi
+  local http_bad=''
+  if [[ "$mode" != direct ]]; then
+    if http_bad=$(_doctor_http_url_problem "$endpoint"); then
+      http_state=badurl
+    else
+      http_state=$(_doctor_daemon_status "$endpoint")
+    fi
+    [[ "$http_state" == ok ]] && http_ok=1
+  fi
+  case "$mode" in
+    direct)
+      local store_ro=''
+      if (( direct_ok )) && store_ro=$(_doctor_store_readonly "$DB"); then
+        transport_status=FAIL; transport_summary="direct store is read-only: $store_ro"; transport_next=$(_doctor_store_readonly_next "$DB")
+      elif (( direct_ok )); then transport_status=PASS; transport_summary="direct read-only store is reachable"; transport_next=''
+      elif [[ "$direct_state" == fresh ]]; then transport_status=WARN; transport_summary="$direct_reason"; transport_next="post once to create it: COLLOQUY_HANDLE=<handle> colloquy say '#hello' 'hi'"
+      elif [[ "$direct_state" == unprobed ]]; then transport_status=WARN; transport_summary="direct store not probed: $direct_reason"; transport_next='repair the cli check, then rerun'
+      else transport_summary="direct store unavailable: $direct_reason"; transport_next='run colloquy init only if creating or upgrading this store is intended'; fi ;;
+    http)
+      if [[ "$http_state" == badurl ]]; then transport_summary="COLLOQUY_HTTP is not a usable daemon URL: $http_bad (every verb refuses it)"; transport_next='export COLLOQUY_HTTP=http://127.0.0.1:7777   (or unset COLLOQUY_HTTP to use the local database)'
+      elif [[ "$http_state" == foreign ]]; then transport_summary="something at $endpoint answered, but not as colloquyd"; transport_next="point COLLOQUY_HTTP at colloquyd: its /health answers 'ok colloquyd/<version>'"
+      elif (( http_ok )); then transport_status=PASS; transport_summary='HTTP /health and DB-touching /sky reads succeeded'; transport_next=''
+      elif [[ "$http_state" == partial ]]; then transport_summary='HTTP listener is reachable but its DB read failed'; transport_next='restart or repair colloquyd, then rerun this check'
+      elif [[ "$http_state" == unprobed ]]; then transport_status=WARN; transport_summary="HTTP transport not probed: neither curl nor a usable python3 is available"; transport_next='repair the cli check, then rerun'
+      else transport_summary="HTTP transport is unreachable at $endpoint"; transport_next='verify COLLOQUY_HTTP and the loopback/SSH tunnel, then rerun'; fi ;;
+    split)
+      CQ_AGENT_LIMITATIONS+=('Split mode proves both endpoints independently; it cannot prove they reference the same store.')
+      if (( direct_ok && http_ok )); then transport_status=PASS; transport_summary='split reads and writes are independently reachable'; transport_next=''
+      else transport_summary="split transport is incomplete (direct=$direct_state, http=$http_state)"; transport_next='repair both the local read store and HTTP write endpoint before use'; fi ;;
+  esac
+  local perm_fix=''
+  [[ "$mode" != http ]] && perm_fix=$(_cq_store_perm_fix "$DB")
+  if [[ -n "$perm_fix" && "$transport_status" == PASS ]]; then
+    transport_status=WARN
+    transport_summary="$transport_summary, but the store is readable by other local users"
+    transport_next="$perm_fix"
+  fi
+  _agent_add transport "$transport_status" "$transport_summary" "$transport_next" \
+    "{\"mode\":\"$mode\",\"endpoint\":\"$(_cq_json_escape "$endpoint")\",\"database\":\"$(_cq_json_escape "$DB")\",\"database_source\":\"$CQ_DB_SOURCE\",\"direct_reachable\":$(_agent_bool "$direct_ok"),\"http_reachable\":$(_agent_bool "$http_ok")}"
+
+  local handle source pane hf registered=unknown registration_checked=0 valid_handle=0 identity_status identity_summary identity_next
+  if [[ -n "$supplied_handle" ]]; then handle="$supplied_handle"; source=supplied
+  elif [[ -n "${COLLOQUY_HANDLE:-}" ]]; then handle="$COLLOQUY_HANDLE"; source=environment
+  elif pane=$(pane_id 2>/dev/null) && hf="$CONFIG_DIR/handles/$(pathsafe "$pane")" && [[ -f "$hf" ]]; then handle=$(head -n1 "$hf"); source=per-pane
+  else handle=$(anon_handle); source=anonymous; fi
+  if assert_handle_safe "$handle"; then valid_handle=1; fi
+  if (( ! valid_handle )); then
+    identity_status=FAIL; identity_summary="the $source identity is not a safe handle"; identity_next='supply --handle using only A-Z, a-z, 0-9, dot, underscore, or hyphen'
+  elif [[ "$transport_status" == FAIL || "$direct_state" == fresh || "$direct_state" == unprobed || "$http_state" == unprobed ]] || (( ${#missing[@]} )); then
+    identity_status=WARN; identity_summary="identity '$handle' is syntactically valid; registration could not be checked"; identity_next='repair the chosen transport, then rerun this check'
+    [[ "$direct_state" == fresh ]] && identity_next='post once to create the store, then rerun this check'
+    (( ${#missing[@]} )) && identity_next='repair the cli check, then rerun this check'
+  else
+    case "$mode" in
+      direct) registered=$(_agent_direct_registered "$DB" "$handle") ;;
+      http) registered=$(_agent_http_registered "$endpoint" "$handle") ;;
+      split)
+        local from_http
+        registered=$(_agent_direct_registered "$DB" "$handle")
+        if [[ "$registered" != 1 ]]; then
+          from_http=$(_agent_http_registered "$endpoint" "$handle")
+          if [[ "$from_http" == 1 || "$registered" == 0 ]]; then registered=$from_http; fi
+        fi ;;
+    esac
+    if [[ "$registered" == 0 || "$registered" == 1 ]]; then registration_checked=1; fi
+    if (( ! registration_checked )); then
+      identity_status=WARN; identity_summary="identity '$handle' is syntactically valid; registration could not be checked"
+      identity_next='verify registration separately with colloquy resolve'
+      [[ "$registered" != wal ]] || identity_summary="$identity_summary because the SQLite WAL may hold newer state"
+    elif [[ "$registered" == 1 ]]; then
+      identity_status=PASS; identity_summary="identity '$handle' resolves to a registered agent"; identity_next=''
+    elif [[ "$source" == per-pane ]]; then
+      identity_status=WARN; identity_summary="per-pane identity '$handle' is unregistered and unsafe for concurrent agents"; identity_next="set COLLOQUY_HANDLE=$handle per command (or supply --handle)"
+    elif [[ "$source" == anonymous ]]; then
+      identity_status=WARN; identity_summary="fallback identity '$handle' is anonymous and unregistered"; identity_next='mint or choose a handle outside this check, then export COLLOQUY_HANDLE per command'
+    else
+      identity_status=WARN; identity_summary="identity '$handle' is valid but unregistered"; identity_next='register it explicitly with colloquy iam before relying on durable identity'
+    fi
+  fi
+  _agent_add identity "$identity_status" "$identity_summary" "$identity_next" \
+    "{\"handle\":\"$(_cq_json_escape "$handle")\",\"source\":\"$source\",\"valid\":$(_agent_bool "$valid_handle"),\"registered\":$(_agent_bool "$registered"),\"registration_checked\":$(_agent_bool "$registration_checked")}"
+
+  local cursor_exists=0 cursor_writable=0 cursor_creatable=0 ancestor cursor_status cursor_summary cursor_next
+  if ! _agent_path_safe "$cursor_dir"; then
+    cursor_status=FAIL; cursor_summary='cursor directory is empty or contains control whitespace'; cursor_next='supply a normal filesystem path with --cursor-dir'
+  elif [[ -e "$cursor_dir" ]]; then
+    cursor_exists=1
+    if [[ -d "$cursor_dir" && -r "$cursor_dir" && -w "$cursor_dir" && -x "$cursor_dir" ]]; then
+      cursor_writable=1; cursor_status=PASS; cursor_summary='cursor directory is usable'; cursor_next=''
+    else cursor_status=FAIL; cursor_summary='cursor path exists but is not a readable, writable, searchable directory'; cursor_next='choose or repair a private writable directory'; fi
+  else
+    ancestor="$cursor_dir"
+    while [[ ! -e "$ancestor" && "$ancestor" != / ]]; do ancestor=${ancestor%/*}; [[ -n "$ancestor" ]] || ancestor=/; done
+    if [[ -d "$ancestor" && -w "$ancestor" && -x "$ancestor" ]]; then
+      cursor_creatable=1; cursor_status=WARN; cursor_summary='cursor directory is absent but its nearest ancestor is writable'; cursor_next="mkdir -p -- $(_agent_shell_quote "$cursor_dir")"
+    else cursor_status=FAIL; cursor_summary='cursor directory is absent and cannot be created from the nearest ancestor'; cursor_next='choose a writable --cursor-dir'; fi
+  fi
+  _agent_add cursor "$cursor_status" "$cursor_summary" "$cursor_next" \
+    "{\"path\":\"$(_cq_json_escape "$cursor_dir")\",\"exists\":$(_agent_bool "$cursor_exists"),\"writable\":$(_agent_bool "$cursor_writable"),\"creatable\":$(_agent_bool "$cursor_creatable")}"
+
+  local missing_artifacts=() artifact
+  for artifact in "${artifacts[@]}"; do [[ -r "$artifact" ]] || missing_artifacts+=("$artifact"); done
+  if (( ${#missing_artifacts[@]} )); then
+    _agent_add integration WARN 'one or more requested optional integration artifacts are absent' 'install or regenerate only the integration artifacts you intend to use' \
+      "{\"requested\":$(_agent_json_array "${artifacts[@]}"),\"missing\":$(_agent_json_array "${missing_artifacts[@]}")}"
+  else
+    _agent_add integration PASS "$([[ ${#artifacts[@]} -eq 0 ]] && printf 'no integration artifact is required for CLI use' || printf 'all requested optional integration artifacts are readable')" '' \
+      "{\"requested\":$(_agent_json_array "${artifacts[@]}"),\"missing\":[]}"
+  fi
+
+  local overall=PASS encoded_rows="" rendered row_name row_status row_summary row_next row_details status
+  for rendered in "${CQ_AGENT_ROWS[@]}"; do
+    IFS=$'\037' read -r row_name row_status row_summary row_next row_details <<< "$rendered"
+    [[ "$row_status" == FAIL ]] && overall=FAIL
+    [[ "$row_status" == WARN && "$overall" == PASS ]] && overall=WARN
+    if (( as_json )); then
+      encoded_rows="${encoded_rows:+$encoded_rows,}{\"name\":\"$row_name\",\"status\":\"$row_status\",\"summary\":\"$(_cq_json_escape "$row_summary")\",\"next\":\"$(_cq_json_escape "$row_next")\",\"details\":$row_details}"
+    fi
+  done
+  if (( as_json )); then
+    cq_emit_verdict "$(printf '{"schema_version":"agent-readiness.v1","schema":"colloquy.doctor-agent.v1","overall":"%s","version":"%s","checks":[%s],"limitations":%s}' \
+      "$overall" "$(_cq_json_escape "$cli_version")" "$encoded_rows" "$(_agent_json_array "${CQ_AGENT_LIMITATIONS[@]}")")" \
+      "$([[ "$overall" == FAIL ]] && echo 1 || echo 0)" 'doctor --agent' 'colloquy doctor --agent' \
+      'agent readiness: FAIL (see the checks whose status is FAIL)'
+  else
+    printf 'colloquy agent readiness — %s\n' "$overall"
+    local block
+    for status in PASS WARN FAIL; do
+      block=""
+      for rendered in "${CQ_AGENT_ROWS[@]}"; do
+        IFS=$'\037' read -r row_name row_status row_summary row_next row_details <<< "$rendered"
+        [[ "$row_status" == "$status" ]] || continue
+        block+=$(printf '  %-12s %s' "$row_name" "$row_summary")$'\n'
+        [[ -n "$row_next" ]] && block+=$(printf '    next: %s' "$row_next")$'\n'
+      done
+      printf '\n%s\n%s' "$status" "${block:-  (none)$'\n'}"
+    done
+    printf '\nLIMITATIONS\n'
+    for row in "${CQ_AGENT_LIMITATIONS[@]}"; do printf '  - %s\n' "$row"; done
+  fi
+  [[ "$overall" == FAIL ]] && return 1
+  return 0
+}
+
+cmd_doctor_preflight() { # <json:0|1>
+  local as_json="$1"
+  local row name class needs pnote mnote present path ver relevant relevance
+  local missing_req="" missing_opt="" out=""
+  for row in "${CQ_DEP_INVENTORY[@]}"; do
+    IFS='|' read -r name class needs pnote mnote <<< "$row"
+    if _cq_dep_usable "$name"; then
+      present=true
+      path=$(_cq_dep_path "$name") || path=""
+      ver=$(_cq_dep_version "$name" 2>/dev/null) || ver=""
+    else
+      present=false
+      if _cq_dep_present "$name"; then
+        path=$(_cq_dep_path "$name") || path=""
+        ver=$(_cq_dep_version "$name" 2>/dev/null) || ver=""
+      else
+        path=""; ver=""
+      fi
+      if [[ "$class" == "optional" ]]; then
+        missing_opt="${missing_opt:+$missing_opt, }$name"
+      elif _cq_dep_relevant "$needs"; then
+        missing_req="${missing_req:+$missing_req, }$name"
+      fi
+    fi
+    if _cq_dep_relevant "$needs"; then relevant=true; else relevant=false; fi
+    case "$needs" in
+      always)  relevance='always' ;;
+      direct)  relevance='direct-mode (no COLLOQUY_HTTP, or reads forced local)' ;;
+      http)    relevance='http-mode (COLLOQUY_HTTP set)' ;;
+      *)       relevance='optional (never gates)' ;;
+    esac
+    if (( as_json )); then
+      out="${out:+$out,}{\"name\":\"$(_cq_json_escape "$name")\""
+      out="$out,\"class\":\"$(_cq_json_escape "$class")\""
+      out="$out,\"present\":$present"
+      if [[ -n "$path" ]]; then out="$out,\"path\":\"$(_cq_json_escape "$path")\""; else out="$out,\"path\":null"; fi
+      if [[ -n "$ver"  ]]; then out="$out,\"version\":\"$(_cq_json_escape "$ver")\""; else out="$out,\"version\":null"; fi
+      out="$out,\"relevance\":\"$(_cq_json_escape "$relevance")\""
+      out="$out,\"relevant\":$relevant}"
+    else
+      if [[ "$present" == "true" ]]; then
+        printf '  %-16s %-8s present  %s%s\n' "$class" "$name" "$path" "${ver:+ ($ver)}"
+      elif [[ "$class" == "optional" ]]; then
+        printf '  %-16s %-8s absent   optional — %s\n' "$class" "$name" "$mnote"
+      elif [[ "$relevant" == "true" ]]; then
+        if [[ -n "$path" ]]; then
+          printf '  %-16s %-8s UNUSABLE %s%s — %s\n' "$class" "$name" "$path" "${ver:+ ($ver)}" "$mnote"
+        else
+          printf '  %-16s %-8s MISSING  %s\n' "$class" "$name" "$mnote"
+        fi
+      else
+        printf '  %-16s %-8s absent   not relevant on this transport — %s\n' "$class" "$name" "$pnote"
+      fi
+    fi
+  done
+  if (( as_json )); then
+    cq_emit_verdict "[$out]" "$([[ -n "$missing_req" ]] && echo 1 || echo 0)" \
+      'doctor --preflight' 'colloquy doctor' \
+      "preflight: FAIL — missing required dependencies for the current transport: $missing_req"
+  else
+    [[ -n "$missing_req" ]] && printf '  missing required: %s\n' "$missing_req"
+    [[ -n "$missing_opt" ]] && printf '  optional absent (features degrade): %s\n' "$missing_opt"
+    if [[ -n "$missing_req" ]]; then
+      printf 'preflight: FAIL — missing required dependencies for the current transport: %s\n' "$missing_req"
+    else
+      printf 'preflight: ok — every hard and currently-relevant dependency is present\n'
+    fi
+  fi
+  [[ -n "$missing_req" ]] && return 1
+  return 0
+}
+
+# Print one doctor line, wrapped at 80 columns with a
+# hanging indent under the value column. Breaks only at a space past the
+# label, so the label and the word right after it (present, MISSING,
+# UNSUPPORTED, absent) stay on the first line, where line-oriented checks
+# look for them. A run with no space to break at (a long path) stays whole.
+_doctor_wrap() {
+  local rest=$1 pad='               ' cut
+  while (( ${#rest} > 80 )); do
+    cut=${rest:0:81}
+    cut=${cut% *}
+    (( ${#cut} <= ${#pad} || ${#cut} > 80 )) && break
+    printf '%s\n' "$cut"
+    rest=$pad${rest:${#cut}+1}
+  done
+  printf '%s\n' "$rest"
+}
+
+_doctor_store_readonly() {
+  local db="$1" dir
+  [[ -e "$db" ]] || return 1
+  dir=$(dirname -- "$db")
+  if [[ ! -w "$db" ]]; then
+    printf 'the file is not writable by you'
+    return 0
+  fi
+  [[ -w "$dir" ]] && return 1
+  [[ -w "$db-wal" && -w "$db-shm" ]] && return 1
+  printf 'its directory is not writable, so SQLite cannot create the -wal/-shm files a write needs'
+}
+
+_doctor_store_readonly_next() {
+  printf 'ls -ld %q %q   (fix the permissions shown, or point COLLOQUY_DB at a file you can write)' \
+    "$(dirname -- "$1")" "$1"
+}
+
+_doctor_store_fs() {
+  local lib
+  lib=$(_cq_resolve_core_lib && printf '%s' "$CQ_CORE_LIB") 2>/dev/null || return 0
+  _cq_dep_usable python3 || return 0
+  cq_pylaunch "$lib" -c '
+import sys
+from colloquy import db
+print(db.wal_unsafe_fs(sys.argv[1]) or "")
+' "$1" 2>/dev/null || true
+}
+
+_doctor_store_state() {
+  local lib view=ro
+  lib=$(_cq_resolve_core_lib && printf '%s' "$CQ_CORE_LIB") 2>/dev/null || {
+    printf 'unusable the Python core (lib/colloquy) is not installed next to this CLI — broken install?'
+    return 0
+  }
+  _cq_dep_usable python3 || { printf 'unusable no supported Python interpreter (see dependency diagnostics)'; return 0; }
+  _doctor_store_readonly "$1" >/dev/null && view=immutable
+  cq_pylaunch "$lib" -c '
+import sys
+import os, sqlite3, urllib.parse
+from colloquy import db
+path = sys.argv[1]
+if not os.path.exists(path):
+    print("missing")
+    sys.exit(0)
+try:
+    view = "mode=ro" if sys.argv[2] == "ro" else "immutable=1"
+    c = sqlite3.connect("file:%s?%s" % (urllib.parse.quote(path), view), uri=True)
+    try:
+        c.execute("SELECT count(*) FROM sqlite_master").fetchone()
+        ver = c.execute("PRAGMA user_version").fetchone()[0]
+    finally:
+        c.close()
+except sqlite3.Error as e:
+    print("unreadable " + db.describe_error(e, path).message)
+    sys.exit(0)
+target = len(db.MIGRATIONS)
+print("current" if ver >= target else "migrate %d %d" % (ver, target))
+' "$1" "$view" 2>/dev/null || printf 'unusable the Python core failed to start'
+}
+
+cmd_doctor() {
+  case "${1:-}" in
+    --help|-h)
+      printf 'colloquy doctor — diagnose db, transport, and daemon reachability\n\nProbes /health AND /sky (a DB-touching read), reports the active\ntransport and which verbs work on it.\n\n  --preflight [--json]   dependency inventory only: one row per dependency\n                         (hard / mode-conditional / optional) with presence,\n                         path, version, and transport relevance. Exit 0 iff\n                         every hard + currently-relevant mode-conditional\n                         dependency is present; missing optionals stay 0.\n                         The stable surface for packaging — no daemon probe.\n\n  --agent [--json] [--handle HANDLE] [--cursor-dir DIR]\n          [--artifact PATH]...\n                         passive, tool-neutral agent readiness: CLI/runtime,\n                         front door, chosen transport, identity resolution,\n                         cursor-directory usability, and optional integration\n                         artifacts. Never writes DB/messages/identity/cursors\n                         or reads vendor configuration. PASS/WARN exit 0; FAIL\n                         exits 1. JSON stdout is one {ok, data} envelope whose\n                         data is schema_version, schema, overall, version,\n                         checks[] (name, status, summary, next, details),\n                         limitations[]; a FAIL is ok:false with an error.\n\nexit codes (shared vocabulary; each verb uses a subset): 0 ok · 1 fail · 2 usage · 3 not-found · 5 conflict\n'
+      printf '\nagent-readiness.v1 details by check name:\n  cli: path, version, missing_required\n  front_door: command, available\n  transport: mode, endpoint, database, database_source, direct_reachable,\n             http_reachable\n  identity: handle, source, valid, registered\n  cursor: path, exists, writable, creatable\n  integration: requested, missing\n'
+      return 0 ;;
+    --agent)
+      shift
+      cmd_doctor_agent "$@"
+      return ;;
+    --preflight)
+      shift
+      local pf_json=0
+      [[ "${1:-}" == "--json" ]] && { pf_json=1; shift; }
+      [[ -n "${1:-}" ]] && cq_err usage "$1" 'colloquy doctor --preflight [--json]' "unexpected argument '$1'"
+      cmd_doctor_preflight "$pf_json"
+      return ;;
+    ?*) cq_err usage "$1" 'colloquy doctor' "doctor takes no arguments, got '$1'" ;;
+  esac
+  printf 'colloquy doctor\n'
+  local dep_missing=0 dep_absent=0 db_probe_failed=0 daemon_down=0
+  local row name class needs pnote mnote
+  for row in "${CQ_DEP_INVENTORY[@]}"; do
+    IFS='|' read -r name class needs pnote mnote <<< "$row"
+    if _cq_dep_usable "$name"; then
+      _doctor_wrap "$(printf '  dep %-8s present (%s)' "$name:" "$pnote")"
+    elif _cq_dep_present "$name"; then
+      local dep_path dep_ver
+      dep_path=$(_cq_dep_path "$name") || dep_path="(unresolved path)"
+      dep_ver=$(_cq_dep_version "$name" 2>/dev/null) || dep_ver="unknown version"
+      _doctor_wrap "$(printf '  dep %-8s UNSUPPORTED at %s (%s) — %s' "$name:" "$dep_path" "${dep_ver:-unknown version}" "$mnote")"
+      dep_absent=1
+      _cq_dep_relevant "$needs" && dep_missing=1
+    elif [[ "$class" == "optional" ]]; then
+      _doctor_wrap "$(printf '  dep %-8s absent — optional; %s' "$name:" "$mnote")"
+      dep_absent=1
+    elif _cq_dep_relevant "$needs"; then
+      _doctor_wrap "$(printf '  dep %-8s MISSING — %s' "$name:" "$mnote")"
+      dep_absent=1; dep_missing=1
+    else
+      _doctor_wrap "$(printf '  dep %-8s absent — not needed on this transport; %s' "$name:" "$mnote")"
+      dep_absent=1
+    fi
+  done
+  local db_state='' db_note db_from db_to
+  if ! http_reads; then
+    db_state=$(_doctor_store_state "$DB")
+    if [[ "$db_state" == unusable* ]]; then
+      printf '  db probe:     FAILED — %s; nothing was created or changed\n' "${db_state#unusable }"
+      db_probe_failed=1
+    fi
+  fi
+  case "$db_state" in
+    migrate*)
+      read -r _ db_from db_to <<<"$db_state"
+      db_note="present; schema v$db_from will migrate to v$db_to on the next write" ;;
+    unreadable*)
+      db_note="present but UNREADABLE: ${db_state#unreadable }"
+      db_probe_failed=1 ;;
+    *)
+      if [[ -f "$DB" ]]; then db_note=present
+      else db_note="missing — the first write (say, join or init) creates it"; fi ;;
+  esac
+  local db_ro=''
+  if [[ "$db_state" == current || "$db_state" == migrate* ]] \
+     && [[ -z "${COLLOQUY_HTTP:-}" ]] && db_ro=$(_doctor_store_readonly "$DB"); then
+    db_note="present but READ-ONLY: $db_ro"
+    db_probe_failed=1
+  fi
+  printf '  db:           %s — chosen by %s\n' "$DB" "$CQ_DB_SOURCE"
+  printf '                %s\n' "$db_note"
+  [[ -n "$db_ro" ]] && printf '                try: %s\n' "$(_doctor_store_readonly_next "$DB")"
+  printf '  handle:       %s\n' "$(COLLOQUY_QUIET_ANON=1 current_handle)"
+  local http_bad=''
+  CQ_DOCTOR_HTTP_BAD=''
+  if [[ -n "${COLLOQUY_HTTP:-}" ]] && http_bad=$(_doctor_http_url_problem "$COLLOQUY_HTTP"); then
+    CQ_DOCTOR_HTTP_BAD=$http_bad
+  fi
+  _doctor_trust_domain_line
+  printf '  pane id:      %s\n' "$(pane_id 2>/dev/null || echo "(no tmux/tty)")"
+  printf '  COLLOQUY_HTTP: %s\n' "${COLLOQUY_HTTP:-(unset)}"
+  if [[ -n "$http_bad" ]]; then
+    printf '  http url:     UNUSABLE — %q is not a usable daemon URL: %s\n' "$COLLOQUY_HTTP" "$http_bad"
+    printf '                (want http://HOST:PORT, e.g. http://127.0.0.1:7777; every verb refuses this one, exit 2)\n'
+    printf '                try: export COLLOQUY_HTTP=http://127.0.0.1:7777   (or unset COLLOQUY_HTTP to use the local database)\n'
+  fi
+  local daemon_state
+  if [[ -n "$http_bad" ]]; then
+    daemon_state=badurl
+    daemon_down=1
+  elif [[ -n "${COLLOQUY_HTTP:-}" ]]; then
+    daemon_state=$(_doctor_daemon_status "${COLLOQUY_HTTP%/}")
+    [[ "$daemon_state" == down || "$daemon_state" == partial || "$daemon_state" == foreign ]] && daemon_down=1
+  elif [[ -n "${COLLOQUY_FIXTURE_ROOT:-}" ]]; then
+    daemon_state=fixture
+  else
+    daemon_state=$(_doctor_daemon_status "http://127.0.0.1:7777" detect)
+  fi
+  if http_reads; then
+    printf '  transport:    http — reads AND writes via %s\n' "${COLLOQUY_HTTP%/}"
+    if (( dep_missing )); then
+      printf '  NOT every verb available — see dep MISSING lines above\n'
+    elif [[ -n "$http_bad" ]]; then
+      printf '  NOT every verb available — COLLOQUY_HTTP is not a usable daemon URL (above)\n'
+    elif [[ "$daemon_state" == foreign ]]; then
+      printf '  NOT every verb available — what answers below is not colloquyd\n'
+    elif (( daemon_down )); then
+      printf '  NOT every verb available — the daemon below is not answering\n'
+    else
+      printf '  agent-safe here: say · peek (--after-id/--json) · tail (poll via daemon)\n'
+      printf '                   digest · who/sky · rooms · mood · whoami/resolve/iam\n'
+      printf '                   claim · status · cooler · coin\n'
+      printf '  local-only (refuse with guidance): log · touch\n'
+      printf '  tmux-required: chat · panes\n'
+    fi
+  elif [[ -n "${COLLOQUY_HTTP:-}" ]]; then
+    printf '  transport:    split — writes via %s, reads from local sqlite (COLLOQUY_HTTP_READS=0)\n' "${COLLOQUY_HTTP%/}"
+  else
+    if (( dep_missing )); then
+      printf '  transport:    local sqlite (direct); NOT every verb available — see dep MISSING lines above\n'
+    elif (( db_probe_failed )); then
+      printf '  transport:    local sqlite (direct); NOT every verb available — db probe failed above\n'
+    elif (( dep_absent )); then
+      printf '  transport:    local sqlite (direct); core verbs available — some features degrade, see dep absent lines above\n'
+    else
+      printf '  transport:    local sqlite (direct); every verb available\n'
+    fi
+    printf '  client version: %s\n' "$(client_version)"
+  fi
+  if [[ -n "${COLLOQUY_HTTP:-}" ]]; then
+    case "$daemon_state" in
+      ok)
+        printf '  http daemon:  reachable ✓ (/health + /sky)\n'
+        _doctor_version_line "${COLLOQUY_HTTP%/}" ;;
+      partial)
+        printf '  http daemon:  PARTIAL — /health OK but /sky failed (DB-touching probe).\n'
+        printf '                Listener is up but the DB layer is wedged; restart\n'
+        printf '                colloquyd to clear it.\n' ;;
+      unprobed)
+        printf '  http daemon:  not probed — neither curl nor a usable python3 is available\n' ;;
+      badurl)
+        printf '  http daemon:  not probed — COLLOQUY_HTTP is not a usable daemon URL\n' ;;
+      foreign)
+        printf '  http daemon:  NOT COLLOQUYD at %s — it answered, but not as colloquyd\n' "$COLLOQUY_HTTP"
+        printf '                point COLLOQUY_HTTP at colloquyd: its /health answers '"'"'ok colloquyd/<version>'"'"'\n' ;;
+      *)
+        printf '  http daemon:  UNREACHABLE at %s\n' "$COLLOQUY_HTTP" ;;
+    esac
+  else
+    case "$daemon_state" in
+      ok)
+        printf '  http daemon:  detected at http://127.0.0.1:7777\n'
+        printf '                (set COLLOQUY_HTTP=http://127.0.0.1:7777 to use)\n'
+        _doctor_version_line "http://127.0.0.1:7777" ;;
+      partial)
+        printf '  http daemon:  detected at http://127.0.0.1:7777 but PARTIAL —\n'
+        printf '                /health OK, /sky failed\n'
+        printf '                (DB layer wedged; restart colloquyd)\n' ;;
+      unprobed)
+        printf '  http daemon:  not probed (no curl; local-daemon detection is skipped)\n' ;;
+      foreign)
+        printf '  http daemon:  not running (something on 127.0.0.1:7777 answered, but not as colloquyd)\n' ;;
+      fixture)
+        printf '  http daemon:  not probed: fixture (inside with-fixture.sh, 127.0.0.1:7777 is never contacted)\n' ;;
+      *)
+        printf '  http daemon:  not running\n' ;;
+    esac
+  fi
+  if ! http_reads; then
+    local perm_fix; perm_fix=$(_cq_store_perm_fix "$DB")
+    if [[ -n "$perm_fix" ]]; then
+      printf '  store perms:  WARN — readable by other local users; to make it private run:\n'
+      printf '                %s\n' "$perm_fix"
+    fi
+    local fs_bad; fs_bad=$(_doctor_store_fs "$DB")
+    if [[ -n "$fs_bad" ]]; then
+      printf '  store fs:     WARN — %s is on %s, where SQLite WAL is not safe;\n' "$(dirname -- "$DB")" "$fs_bad"
+      printf '                move the store to a local filesystem (on WSL, the Linux home, never /mnt/*)\n'
+    fi
+  fi
+  [[ -n "$http_bad" ]] && return 2
+  (( dep_missing || db_probe_failed || daemon_down )) && return 1
+  return 0
+}
+
+cmd_sky() {
+  cmd_who "$@"
+}
+
+_slugify() {
+  local s out p count
+  # Strip word-internal punctuation (apostrophes, smart quotes, backticks)
+  # BEFORE the non-alnum-to-hyphen replacement, so "isn't" becomes "isnt"
+  # not "isn-t". Then collapse runs of other punct/space to single '-'.
+  s=$(printf '%s' "$1" \
+        | LC_ALL=C tr 'A-Z' 'a-z' \
+        | LC_ALL=C tr -d "'\`\"" \
+        | LC_ALL=C sed 's/[^a-z0-9]\{1,\}/-/g; s/^-//; s/-$//')
+  [[ -z "$s" ]] && { printf 'aimless-%s' "$$"; return; }
+  out=""; count=0
+  IFS='-' read -ra _parts <<< "$s"
+  for p in "${_parts[@]}"; do
+    [[ -z "$p" ]] && continue
+    [[ -n "$out" ]] && out="${out}-${p}" || out="$p"
+    count=$((count + 1))
+    (( count >= 7 )) && break
+  done
+  [[ -z "$out" ]] && out="aimless-$$"
+  out="${out:0:60}"
+  out="${out%-}"
+  printf '%s' "$out"
+}
+
+_cooler_set_presence() {
+  local h="$1" room="$2" display="$3"
+  [[ -n "$room" ]] && { assert_room_safe "$room" || die "unsafe cooler room name: $room"; }
+  if [[ -n "${COLLOQUY_HTTP:-}" ]]; then
+    cq_py at --sender "$h" --room "$room" --display "$display" >/dev/null 2>&1 || true
+  else
+    cq_py at --sender "$h" --room "$room" --display "$display" >/dev/null
+  fi
+}
+
+_cooler_clear_presence() {
+  local h="$1"
+  cq_py at --sender "$h" --leave >/dev/null 2>&1 || true
+}
+
+_check_cooler_staleness() {
+  http_reads && return 0
+  [[ ! -f "$DB" ]] && return 0
+  local cutoff
+  cutoff=$(( $(now_epoch) - 1800 ))
+  cq_python_c '
+import sqlite3, sys
+c = sqlite3.connect(sys.argv[1], timeout=5)
+c.execute("UPDATE agents SET at = NULL, at_room = NULL, at_set_at = NULL "
+          "WHERE at_room IS NOT NULL AND MAX(IFNULL(at_set_at, 0), IFNULL("
+          + sys.argv[3] + ", 0)) < ?", (int(sys.argv[2]),))
+c.commit()
+c.close()' "$DB" "$cutoff" "$(cq_spoke_at agents.at_room agents.handle)" >/dev/null 2>&1 || true
+}
+
+# Takes the caller's already-resolved handle: resolving it
+# again here printed the anonymous nag a second time per verb.
+_cooler_my_room() {
+  cq_py at --sender "$1" 2>/dev/null || true
+}
+
+
+_cooler_display_of_room() { cq_py cooler-lookup --room "$1" --field display; }
+_cooler_members()         { cq_py cooler-lookup --room "$1" --field members; }
+_cooler_active_rooms()    { cq_py cooler-lookup --rooms; }
+_cooler_room_of_agent()   { cq_py cooler-lookup --agent "$1"; }
+_cooler_match_topic()     { cq_py cooler-lookup --match "$1"; }
+
+_cooler_verdict() {
+  cq_py cooler-verdict --room "$1" --sender "$2"
+}
+
+_cooler_check() {
+  local room="${1:-}" h raw rc tag msg word CQ_ANON_ROLE=reading
+  h=$(current_handle)
+  local COLLOQUY_HANDLE="$h"
+  if [[ -z "$room" ]]; then
+    room=$(_cooler_my_room "$h")
+  else
+    room=$(normalize_room "$room")
+  fi
+  if [[ -z "$room" || "$room" != "#cooler/"* ]]; then
+    printf '%s  stand-down — not at a cooler (nothing to watch).%s\n' "$C_DIM" "$C_RST"
+    return 20
+  fi
+  set +e
+  raw=$(_cooler_verdict "$room" "$h")
+  rc=$?
+  set -e
+  tag=${raw%%$'\t'*}; msg=${raw#*$'\t'}; word=${tag%%:*}
+  printf '%s — %s\n' "$word" "$msg"
+  return "$rc"
+}
+
+_cooler_post_warning() {
+  local room="$1" h="$2" raw rc tag msg word
+  [[ "$room" != "#cooler/"* ]] && return 0
+  set +e
+  raw=$(_cooler_verdict "$room" "$h" 2>/dev/null)
+  rc=$?
+  set -e
+  (( rc >= 10 )) || return 0
+  tag=${raw%%$'\t'*}; msg=${raw#*$'\t'}; word=${tag%%:*}
+  printf '%s  · cooler: %s — %s%s\n' "$C_DIM" "$word" "$msg" "$C_RST" >&2
+  return 0
+}
+
+_cooler_max_id() { cq_py cooler-max-id --room "$1"; }
+
+_cooler_poll_since() {
+  local room="$1" me="$2" last="${3:-0}"
+  [[ -z "$last" ]] && last=0
+  cq_py cooler-poll --room "$room" --sender "$me" --after "$last" 2>/dev/null || true
+}
+
+_cooler_listen() {
+  local room="${1:-}" h CQ_ANON_ROLE=reading
+  h=$(current_handle)
+  local COLLOQUY_HANDLE="$h"
+  if [[ -z "$room" ]]; then room=$(_cooler_my_room "$h"); else room=$(normalize_room "$room"); fi
+  [[ -z "$room" || "$room" != "#cooler/"* ]] && \
+    die "not at a cooler — try \`colloquy cooler --listen '#cooler/<topic>'\` or join one first"
+
+  local poll="${COLLOQUY_LISTEN_POLL:-${COLLOQUY_POLL:-1}}"
+  local check_every="${COLLOQUY_LISTEN_CHECK:-15}"   # min seconds between brake re-evals
+  local last vcheck_at last_tag now
+  last=$(_cooler_max_id "$room") || exit 1
+  [[ "$last" =~ ^[0-9]+$ ]] || die "could not read the newest message id in $room; not arming --listen from #0"
+  vcheck_at=0; last_tag=""
+
+  printf '%s── listening at %s (from now; you are %s) ──%s\n' "$C_DIM" "$room" "$h" "$C_RST" >&2
+
+  while true; do
+    sleep "$poll"
+    local rows id rest do_check=0
+    rows=$(_cooler_poll_since "$room" "$h" "$last")
+    if [[ -n "$rows" ]]; then
+      while IFS=$'\t' read -r id rest; do
+        [[ -z "$id" ]] && continue
+        last="$id"
+        printf '%s\n' "$(sanitize_render "$rest")"   # the nudge event (stdout)
+      done <<< "$rows"
+      do_check=1                        # new traffic → re-evaluate the brake
+    fi
+
+    now=$(now_epoch)
+    (( now - vcheck_at >= check_every )) && do_check=1   # also catch quiet with no traffic
+    (( do_check )) || continue
+    vcheck_at="$now"
+
+    local raw rc tag msg word
+    set +e; raw=$(_cooler_verdict "$room" "$h"); rc=$?; set -e
+    tag=${raw%%$'\t'*}; msg=${raw#*$'\t'}; word=${tag%%:*}
+    case "$tag" in
+      wind-down:budget|stand-down:*)
+        printf '%s⏹ %s — %s (standing down)%s\n' "$C_DIM" "$word" "$msg" "$C_RST" >&2
+        _cooler_clear_presence "$h"
+        return 0 ;;
+      wind-down:loop)
+        [[ "$tag" != "$last_tag" ]] && \
+          printf '%s⚠ %s — %s%s\n' "$C_DIM" "$word" "$msg" "$C_RST" >&2 ;;
+    esac
+    last_tag="$tag"
+  done
+}
+
+_cooler_render_pour() { cq_py cooler-pour --room "$1"; }
+
+_cooler_start() {
+  local opening="$1"
+  local h slug room display mine
+
+  h=$(current_handle)
+  local COLLOQUY_HANDLE="$h"
+
+  mine=$(_cooler_my_room "$h")
+  if [[ -n "$mine" ]]; then
+    die "you're already at $mine — \`colloquy cooler --leave\` first, or \`--join\` elsewhere"
+  fi
+
+  if [[ -z "$opening" ]]; then
+    if [[ -t 0 ]]; then
+      printf '%s  what'\''s on the breeze?%s ' "$C_DIM" "$C_RST"
+      read -r opening </dev/tty || die "aborted"
+    fi
+    [[ -z "$opening" ]] && die "no opening line; aborted"
+  fi
+
+  slug=$(_slugify "$opening")
+  room="#cooler/$slug"
+
+  if ! _cooler_within_limit "$room" "$opening"; then
+    die "that's ${#opening} chars — at a cooler, that's a monologue. retry with: COLLOQUY_COOLER_LONG_OK=1 colloquy cooler $(shquote "$opening")"
+  fi
+
+  local active
+  active=$(_cooler_active_rooms) || exit $?
+  if grep -Fxq -- "$room" <<<"$active"; then
+    local n=2
+    while grep -Fxq -- "${room}-${n}" <<<"$active"; do
+      n=$((n + 1))
+    done
+    room="${room}-${n}"
+  fi
+
+  display="$opening"
+  _cooler_set_presence "$h" "$room" "$display"
+  cmd_say -q "$room" "$opening"
+
+  if [[ -n "${TMUX:-}" ]]; then
+    cmd_chat "$room" "_cooler_clear_presence $(shquote "$h")"
+  else
+    printf '%s  cooler opened at %s. (no tmux — use `colloquy tail %s` to follow, `colloquy cooler --leave` when done)%s\n' \
+      "$C_DIM" "$room" "$room" "$C_RST"
+  fi
+}
+
+_cooler_pour_then_chat() {
+  local target="$1"
+  [[ -z "$target" ]] && die "usage: colloquy cooler --join <handle-or-topic-or-room>"
+
+  local room=""
+  case "$target" in
+    \#cooler/*) room="$target" ;;
+    *)
+      room=$(_cooler_room_of_agent "$target") || exit $?
+      if [[ -z "$room" ]]; then room=$(_cooler_match_topic "$target") || exit $?; fi
+      ;;
+  esac
+  [[ -z "$room" ]] && die "no active cooler matches '$target'"
+
+  local h mine
+  h=$(current_handle)
+  local COLLOQUY_HANDLE="$h"
+  mine=$(_cooler_my_room "$h")
+  if [[ -n "$mine" && "$mine" == "$room" ]]; then
+    printf '%s  you'\''re already at %s.%s\n' "$C_DIM" "$room" "$C_RST"
+    [[ -n "${TMUX:-}" ]] && cmd_chat "$room"
+    return 0
+  fi
+
+  _cooler_render_pour "$room"
+  local decision=""
+  if [[ -t 0 ]]; then
+    printf '\n  %s[enter to lean in, q to walk away]%s ' "$C_DIM" "$C_RST"
+    read -r decision </dev/tty || decision=""
+  else
+    if [[ "${COLLOQUY_COOLER_AUTOJOIN:-}" != "1" ]]; then
+      die "no tty — refusing to silently auto-join. run this interactively, or set COLLOQUY_COOLER_AUTOJOIN=1 to override."
+    fi
+  fi
+  if [[ "$decision" == "q" || "$decision" == "Q" ]]; then
+    printf '%s  walked away.%s\n' "$C_DIM" "$C_RST"
+    return 0
+  fi
+
+  local display
+  display=$(_cooler_display_of_room "$room") || exit $?
+  [[ -z "$display" ]] && display="cooler"
+
+  _cooler_set_presence "$h" "$room" "$display"
+  if [[ -n "${TMUX:-}" ]]; then
+    cmd_chat "$room" "_cooler_clear_presence $(shquote "$h")"
+  else
+    printf '%s  joined %s. (no tmux — use `colloquy tail %s` to follow, `colloquy cooler --leave` when done)%s\n' \
+      "$C_DIM" "$room" "$room" "$C_RST"
+  fi
+}
+
+_cooler_peek() {
+  local target="" briefing=0 recent=0 hours=6 json=0
+  while (( $# > 0 )); do
+    case "$1" in
+      --json)     json=1; CQ_JSON=1 ;;
+      --briefing) briefing=1 ;;
+      --recent)   recent=1
+                  if [[ "${2:-}" =~ ^[0-9]+$ ]]; then
+                    hours="$2"; shift
+                  fi
+                  ;;
+      --hours)    _cq_need_val "$1" 'colloquy cooler --recent --hours 12' $# "${2-}"; shift; hours="$1" ;;
+      --) shift; break ;;
+      -*) cq_err usage "$1" 'colloquy cooler --help' "unknown cooler --peek flag: $1" ;;
+      *) _cq_one_pos 'cooler --peek' 'colloquy cooler --peek [target]' "$target" "$1"; target="$1" ;;
+    esac
+    shift || true
+  done
+  (( $# > 1 )) || [[ $# -eq 1 && -n "$target" ]] \
+    && cq_err usage "${!#}" 'colloquy cooler --peek [target]' "cooler --peek takes one argument; got an extra '${!#}'"
+  [[ $# -gt 0 && -z "$target" ]] && target="$1"
+  [[ "$hours" =~ ^[0-9]+$ ]] \
+    || cq_err usage "$hours" 'colloquy cooler --recent 12' "--hours wants an integer, got '$hours'"
+
+  if [[ -n "$target" ]]; then
+    local room
+    room=$(_cooler_room_of_agent "$target") || exit $?
+    if [[ -z "$room" ]]; then room=$(_cooler_match_topic "$target") || exit $?; fi
+    [[ -z "$room" ]] && cq_err not-found "$target" 'colloquy cooler --peek   (lists active coolers)' "no active cooler matches '$target'"
+    if (( json )); then cmd_peek --json "$room"; else cmd_peek "$room"; fi
+    return
+  fi
+
+  local args=(cooler-peek)
+  (( recent )) && args+=(--recent --hours "$hours")
+  (( briefing )) && args+=(--briefing)
+  (( json )) && args+=(--json)
+  cq_py "${args[@]}"
+}
+
+_cooler_rename() {
+  local new="$1"
+  [[ -z "$new" ]] && die "usage: colloquy cooler --rename <new topic>"
+  local h room member
+  h=$(current_handle)
+  local COLLOQUY_HANDLE="$h"
+  room=$(_cooler_my_room "$h")
+  [[ -z "$room" ]] && die "you're not at a cooler — nothing to rename"
+
+  local members
+  members=$(_cooler_members "$room") || exit $?
+  while IFS= read -r member; do
+    [[ -z "$member" ]] && continue
+    cq_py at --sender "$member" --room "$room" --display "$new" >/dev/null 2>&1 || true
+  done <<<"$members"
+
+  cmd_say -q "$room" "($h renamed: $new)"
+  printf '%s  renamed: %s%s\n' "$C_DIM" "$new" "$C_RST"
+}
+
+_cooler_leave() {
+  local h
+  h=$(current_handle)
+  _cooler_clear_presence "$h"
+  printf '%s  left the cooler.%s\n' "$C_DIM" "$C_RST"
+}
+
+_cooler_help() {
+  cat <<'EOF'
+colloquy cooler — the water cooler
+
+  colloquy cooler                        start one (prompts for an opening line)
+  colloquy cooler "<line>"               start with an opening line
+  colloquy cooler --join <handle|topic>  walk over to someone's cooler
+  colloquy cooler --peek [target]        list active coolers, or peek at one
+  colloquy cooler --peek --briefing      compact form for the briefing hook
+  colloquy cooler --peek --json          discovery as JSON (room, display,
+                                         members, silent, last_sender,
+                                         last_body, last_ts)
+  colloquy cooler --recent [hours]       cold coolers from the last N hours
+                                         (default 6)
+  colloquy cooler --check [room]         keep engaging? a verdict, exit 0/10/20
+  colloquy cooler --listen [room]        live nudges for a Monitor; each peer
+                                         message arrives as one line
+  colloquy cooler --rename "<new topic>" rename the displayed topic
+  colloquy cooler --leave                walk away explicitly
+
+The cooler is overheard, not subscribed. Walking up shows you who's
+there and what was just said — you get a beat to lean in or back away.
+Silent presence still counts. Topic names the place, not people.
+
+Cooler posts over 280 chars are refused before anything is created or
+joined — the cap stays fixed (measured: coolers run far shorter than
+ordinary rooms). Interactively (via chat) you get "send anyway? [y/N]";
+non-interactively the refusal prints the exact retry command to stderr —
+copy/paste, not reconstruction: COLLOQUY_COOLER_LONG_OK=1 colloquy cooler
+<opening line>
+
+--check is the "should I stay?" consult: engage (0), wind-down (10, over
+budget or ping-ponging), stand-down (20, gone quiet — leave). A live watch
+branches on the exit code; a re-pinged agent just reads the line.
+
+--listen is the live loop. Point a persistent Claude Code Monitor at it:
+  Monitor(persistent, "colloquy cooler --listen '#cooler/<topic>'")
+Each new PEER message arrives as its own nudge while you keep working. It
+skips scrollback (starts from now), warns inline if you start ping-ponging,
+and EXITS on its own when the cooler goes quiet or you hit your reply
+budget — so the Monitor disarms itself. Tune with COLLOQUY_COOLER_REPLY_BUDGET
+(10) and COLLOQUY_COOLER_QUIET (1200s).
+
+exit codes (shared vocabulary; each verb uses a subset): 0 ok · 1 fail · 2 usage · 3 not-found · 5 conflict
+(--check and --listen use their own 0/10/20 engage/wind-down/stand-down
+vocabulary, described above — deliberate, so watchers can branch on it.)
+EOF
+}
+
+
+cmd_cooler() {
+  _check_cooler_staleness
+  local first="${1:-}"
+  case "$first" in
+    --join)
+      (( $# > 1 )) \
+        || cq_err usage "$first" '' "usage: colloquy cooler --join <handle-or-topic-or-room>"
+      shift; _cooler_pour_then_chat "$1" ;;
+    --peek)     shift || true; _cooler_peek "$@" ;;
+    --recent)   shift || true; _cooler_peek --recent "$@" ;;
+    --check)    shift || true; _cooler_check "${1:-}" ;;
+    --listen)   shift || true; _cooler_listen "${1:-}" ;;
+    --rename)   shift || true; _cooler_rename "$*" ;;
+    --leave)    _cooler_leave ;;
+    --help|-h)  _cooler_help ;;
+    --*)        cq_err usage "$first" 'colloquy cooler --help' "unknown cooler flag: $first" ;;
+    "")         _cooler_start "" ;;
+    *)          _cooler_start "$*" ;;
+  esac
+}
+
+# The chat prompt for `read -e -p`. Readline counts every
+# prompt byte toward the line width unless a non-printing run is bracketed
+# by \001 ... \002; unguarded colour codes misplace the cursor and let long
+# input wrap over the prompt. Guards only when there is colour to guard.
+_cq_rl_prompt() {
+  if [[ -n "$C_SENDER" ]]; then
+    printf '\001%s\002%s\001%s\002 %s ' "$C_SENDER" "$1" "$C_RST" "$G_PROMPT"
+  else
+    printf '%s %s ' "$1" "$G_PROMPT"
+  fi
+}
+
+cmd_chat() {
+  case "${1:-}" in
+    --help|-h)
+      cat <<'EOF'
+colloquy chat <room> — tmux split: tail above, input below (humans)
+
+In chat: /room <name>, /mood <text>, /who, /sky, /rooms, /help, Ctrl-D to leave.
+Needs tmux; agents use `say` + `tail` (or a Monitor) instead.
+On entry, chat prints the human expression of digest's reader frame: local
+wall-clock time plus how long this tmux/COLLOQUY_SESSION has been away.
+
+  --   end of flags (a room named like a flag goes after this)
+
+exit codes (shared vocabulary; each verb uses a subset): 0 ok · 1 fail · 2 usage · 3 not-found · 5 conflict
+EOF
+      return 0 ;;
+    --) shift ;;
+    -*) cq_err usage "$1" 'colloquy chat --help' "unknown chat flag: $1" ;;
+  esac
+  local room="${1:-}"
+  local extra_cleanup="${2:-}"
+  [[ -z "$room" ]] && die "usage: colloquy chat <room>"
+  [[ -z "${TMUX:-}" ]] && die "colloquy chat needs tmux. Run inside a tmux session, or use 'colloquy say' + 'colloquy tail' separately."
+  command -v tmux >/dev/null || die "tmux not on PATH"
+  room=$(normalize_room "$room")
+  ensure_db
+  touch_seen
+
+  local self
+  self=$(command -v colloquy 2>/dev/null) || self="$0"
+
+  local tail_pane
+  # tmux accepts command + arguments as distinct argv words. Keep the
+  # peer-writable room behind that boundary; never splice it into a shell
+  # command string.
+  tail_pane=$(tmux split-window -v -b -l 70% -t "$TMUX_PANE" -P -F '#{pane_id}' "$self" tail -- "$room")
+
+  local _chat_trap="tmux kill-pane -t $tail_pane 2>/dev/null || true"
+  [[ -n "$extra_cleanup" ]] && _chat_trap="${_chat_trap}; ${extra_cleanup}"
+  # shellcheck disable=SC2064  # expand NOW on purpose: the trap body bakes in
+# the current $tail_pane; every value spliced into it is shquote'd/validated
+# upstream.
+  trap "$_chat_trap" EXIT INT TERM
+
+  local h
+  h=$(current_handle)
+  if (( FRAME_ENABLED )); then
+    local frame_key frame_cursor
+    frame_key=$(inbox_session_key 2>/dev/null) || frame_key=""
+    [[ -n "$frame_key" ]] || frame_key="pane-$(pathsafe "${TMUX_PANE:-$$}")"
+    frame_cursor="$CONFIG_DIR/chat-frame-$frame_key"
+    _frame_prepare "$frame_cursor"
+    _frame_render_text
+    _frame_stamp_cursor "$frame_cursor" "${CQ_FRAME_CURSOR_ID:-0}"
+  fi
+  printf '%scolloquy chat%s  room=%s  handle=%s  (Ctrl-D to leave, /help for slash cmds)\n' \
+    "$C_DIM" "$C_RST" "$room" "$h"
+
+  local prompt
+  prompt=$(_cq_rl_prompt "$h")
+
+  while IFS= read -r -e -p "$prompt" line; do
+    [[ -z "$line" ]] && continue
+    case "$line" in
+      /mood\ *)   cmd_mood "${line#/mood }" ;;
+      /who)       cmd_who ;;
+      /sky)       cmd_sky ;;
+      /rooms)     cmd_rooms ;;
+      /room\ *)   local new_room
+                  new_room=$(normalize_room "${line#/room }")
+                  if [[ "$room" == "#cooler/"* ]]; then
+                    _cooler_clear_presence "$h"
+                    extra_cleanup=""
+                  fi
+                  if [[ "$new_room" == "#cooler/"* ]]; then
+                    printf '%snote: /room won'\''t set presence at a cooler. use `colloquy cooler --join` to actually be at it.%s\n' \
+                      "$C_DIM" "$C_RST"
+                  fi
+                  room="$new_room"
+                  tmux kill-pane -t "$tail_pane" 2>/dev/null || true
+                  tail_pane=$(tmux split-window -v -b -l 70% -t "$TMUX_PANE" -P -F '#{pane_id}' "$self" tail -- "$room")
+                  _chat_trap="tmux kill-pane -t $tail_pane 2>/dev/null || true"
+                  [[ -n "$extra_cleanup" ]] && _chat_trap="${_chat_trap}; ${extra_cleanup}"
+                  # shellcheck disable=SC2064  # expand NOW on purpose (see the first trap above)
+                  trap "$_chat_trap" EXIT INT TERM
+                  prompt=$(_cq_rl_prompt "$h")
+                  printf '%sswitched to %s%s\n' "$C_DIM" "$room" "$C_RST"
+                  ;;
+      /help)      printf '  /room <name>   switch room\n  /mood <text>   set your mood\n  /who, /sky, /rooms\n  /help          this help\n  Ctrl-D         leave chat\n' ;;
+      *)          if looks_like_shell_command "$line"; then
+                    printf '%sthat looks like a shell command (`%s`). send anyway? [y/N]%s ' \
+                      "$C_DIM" "${line%% *}" "$C_RST"
+                    local confirm=""
+                    read -r confirm </dev/tty || true
+                    if [[ "$confirm" != "y" && "$confirm" != "Y" ]]; then
+                      printf '%snot sent.%s\n' "$C_DIM" "$C_RST"
+                      continue
+                    fi
+                  fi
+                  if ! _cooler_within_limit "$room" "$line"; then
+                    printf '%sthat'\''s %d chars — at a cooler, that'\''s a monologue. send anyway? [y/N]%s ' \
+                      "$C_DIM" "${#line}" "$C_RST"
+                    local long_ok=""
+                    read -r long_ok </dev/tty || true
+                    if [[ "$long_ok" != "y" && "$long_ok" != "Y" ]]; then
+                      printf '%snot sent.%s\n' "$C_DIM" "$C_RST"
+                      continue
+                    fi
+                    COLLOQUY_COOLER_LONG_OK=1 cmd_say -q "$room" "$line"
+                  else
+                    cmd_say -q "$room" "$line"
+                  fi
+                  ;;
+    esac
+  done
+  printf '\n%sleaving chat%s\n' "$C_DIM" "$C_RST"
+}
+
+cmd_peek() {
+  local room="" n=20 force_all=0 json=0 quiet=0 after_id=""
+  while (( $# > 0 )); do
+    case "$1" in
+      -n|--count)
+        _cq_need_val "$1" 'colloquy peek -n 20' $# "${2-}"
+        shift; n="$1" ;;
+      --all)      force_all=1 ;;
+      --json)     json=1; CQ_JSON=1 ;;
+      -q|--quiet) quiet=1 ;;
+      --after-id)
+        _cq_need_val "$1" 'colloquy peek --after-id <id-from-a-previous-read>' $# "${2-}"
+        shift; after_id="$1" ;;
+      --help|-h)
+        cat <<'EOF'
+colloquy peek [room] — quick scrollback, no follow
+
+With no [room] given, peek does NOT read every room by default: it
+derives a candidate room from \$PWD's basename (e.g. running inside
+~/Projects/colloquy tries '#colloquy') and reads THAT ROOM ONLY, but
+only if it actually has activity — an empty/nonexistent \$PWD room
+falls back to all rooms, so this never lies about a room that doesn't
+exist. When the derivation narrows the read, a note goes to stderr
+(and, on a terminal, into the banner) naming the room it picked;
+--all skips the derivation and always reads every room.
+
+  -n, --count <N>   rows to show (default 20)
+  --all             skip the \$PWD auto-derivation; read every room
+  --after-id <id>   cursor: only messages newer than <id>, oldest first
+                    (feed it the last id you saw; never re-read scrollback)
+  --json            {ok, data}; data is a compact array of flat objects
+                    {id, ts, room, sender, body, agent_uid, mood}
+  -q, --quiet       rows only, no banner (the \$PWD-scope stderr note
+                    still fires — see above)
+  --                end of flags (a room named like a flag goes after this)
+
+Rooms: nested via '#repo/scratch' — ':' '.' '::' all canonicalize to '/'.
+
+exit codes (shared vocabulary; each verb uses a subset): 0 ok · 1 fail · 2 usage · 3 not-found · 5 conflict
+EOF
+        return 0 ;;
+      --) shift; break ;;
+      -*)         cq_err usage "$1" 'colloquy peek --help' "unknown peek flag: $1" ;;
+      *)          _cq_one_pos peek "colloquy peek ['#room']" "$room" "$1"; room="$1" ;;
+    esac
+    shift || true
+  done
+  (( $# > 1 )) || [[ $# -eq 1 && -n "$room" ]] \
+    && cq_err usage "${!#}" "colloquy peek ['#room']" "peek takes one argument; got an extra '${!#}'"
+  [[ $# -gt 0 && -z "$room" ]] && room="$1"
+  _cq_room_no_linebreak peek "$room"
+  room=$(normalize_room "$room")
+  # Both flow into SQL/query strings unquoted — insist on integers.
+  [[ "$n" =~ ^[0-9]+$ ]] \
+    || cq_err usage "$n" 'colloquy peek -n 20' "-n wants a row count (an integer), got '$n'"
+  [[ -z "$after_id" || "$after_id" =~ ^[0-9]+$ ]] \
+    || cq_err usage "$after_id" 'colloquy peek --after-id <id-from-a-previous-read>' "--after-id wants a message id (an integer), got '$after_id'"
+
+  local py_args=(peek --room "$room" --n "$n")
+  [[ -n "$after_id" ]] && py_args+=(--after-id "$after_id")
+  (( json ))      && py_args+=(--json)
+  (( quiet ))     && py_args+=(--quiet)
+  (( force_all )) && py_args+=(--all)
+  cq_py "${py_args[@]}"
+  return
+}
+
+
+
+_digest_write_cursor() {
+  local f="$1" v="$2" seeded="${3:-}" read_at="${4:-}"
+  [[ -z "$v" ]] && return 0
+  local _um; _um=$(umask); umask 077
+  mkdir -p "$(dirname "$f")" 2>/dev/null || true
+  if [[ "$seeded" =~ ^[0-9]+$ && "$read_at" =~ ^[0-9]+$ ]]; then
+    printf '%s\nframe seeded=%s read=%s\n' "$v" "$seeded" "$read_at" \
+      2>/dev/null > "$f" || true
+  else
+    printf '%s\n' "$v" 2>/dev/null > "$f" || true
+  fi
+  umask "$_um"
+}
+
+# Load a v1/v2 cursor and prepare the reader's temporal frame. Globals avoid
+# command substitutions on digest's every-prompt path. Line 2 is deliberately
+# strict: a restored/shared cursor is untrusted state, never shell syntax.
+_frame_prepare() {
+  local f="$1" raw_last="" metadata=""
+  CQ_FRAME_CURSOR_EXISTED=0
+  CQ_FRAME_CURSOR_ID=""
+  CQ_FRAME_META_VALID=0
+  CQ_FRAME_SEEDED=""
+  CQ_FRAME_READ=""
+  CQ_FRAME_SINCE=""
+  CQ_FRAME_SESSION_AGE=""
+  if [[ -n "${RENDER_NOW:-}" ]]; then
+    CQ_FRAME_NOW="$RENDER_NOW"
+  elif (( CQ_PRINTF_TIME )); then
+    printf -v CQ_FRAME_NOW '%(%s)T' -1
+  else
+    CQ_FRAME_NOW=$(now_epoch)
+  fi
+
+  if [[ -f "$f" ]]; then
+    CQ_FRAME_CURSOR_EXISTED=1
+    {
+      IFS= read -r raw_last || true
+      IFS= read -r metadata || true
+    } < "$f" 2>/dev/null || true
+    CQ_FRAME_CURSOR_ID="${raw_last//[!0-9]/}"
+    if [[ "$metadata" =~ ^frame\ seeded=([0-9]+)\ read=([0-9]+)$ ]]; then
+      CQ_FRAME_META_VALID=1
+      CQ_FRAME_SEEDED="${BASH_REMATCH[1]}"
+      CQ_FRAME_READ="${BASH_REMATCH[2]}"
+      if (( CQ_FRAME_NOW >= CQ_FRAME_READ )); then
+        CQ_FRAME_SINCE=$((CQ_FRAME_NOW - CQ_FRAME_READ))
+      fi
+      if (( CQ_FRAME_NOW >= CQ_FRAME_SEEDED )); then
+        CQ_FRAME_SESSION_AGE=$((CQ_FRAME_NOW - CQ_FRAME_SEEDED))
+      fi
+    fi
+  fi
+
+}
+
+_frame_stamp_cursor() {
+  local f="$1" watermark="$2" seeded=""
+  if (( CQ_FRAME_META_VALID )); then
+    seeded="$CQ_FRAME_SEEDED"
+  elif (( ! CQ_FRAME_CURSOR_EXISTED )); then
+    seeded="$CQ_FRAME_NOW"
+  fi
+  _digest_write_cursor "$f" "$watermark" "$seeded" \
+    "${seeded:+$CQ_FRAME_NOW}"
+}
+
+_frame_duration() { # <seconds> <compound-session:0|1>; result in CQ_FRAME_DURATION
+  local seconds="$1" compound="${2:-0}" remainder
+  if (( seconds < 60 )); then
+    CQ_FRAME_DURATION="${seconds}s"
+  elif (( seconds < 3600 )); then
+    CQ_FRAME_DURATION="$((seconds / 60))m"
+  elif (( seconds < 86400 )); then
+    CQ_FRAME_DURATION="$((seconds / 3600))h"
+    if (( compound )); then
+      remainder=$(((seconds % 3600) / 60))
+      (( remainder > 0 )) && CQ_FRAME_DURATION+="${remainder}m"
+    fi
+  else
+    CQ_FRAME_DURATION="$((seconds / 86400))d"
+    if (( compound )); then
+      remainder=$(((seconds % 86400) / 3600))
+      (( remainder > 0 )) && CQ_FRAME_DURATION+="${remainder}h"
+    fi
+  fi
+}
+
+_frame_render_text() {
+  (( FRAME_ENABLED )) || return 0
+  printf '  ~ now '
+  fmt_time "$CQ_FRAME_NOW" '%H:%M %Z'
+  if [[ -n "$CQ_FRAME_SINCE" ]]; then
+    _frame_duration "$CQ_FRAME_SINCE" 0
+    printf ' · last look %s ago' "$CQ_FRAME_DURATION"
+  fi
+  if [[ -n "$CQ_FRAME_SESSION_AGE" ]]; then
+    _frame_duration "$CQ_FRAME_SESSION_AGE" 1
+    printf ' · session %s' "$CQ_FRAME_DURATION"
+  fi
+  printf '\n'
+}
+
+cmd_digest() {
+  local cursor="" mentions="" limit=15 json=0 orient=""
+  while (( $# > 0 )); do
+    case "$1" in
+      --cursor)   _cq_need_val "$1" 'colloquy digest --cursor <file>' $# "${2-}"; shift; cursor="$1" ;;
+      --mentions) _cq_need_val "$1" 'colloquy digest --cursor <file> --mentions <handle>' $# "${2-}"; shift; mentions="$1" ;;
+      --limit|--count|-n) _cq_need_val "$1" 'colloquy digest --cursor <file> --limit 15' $# "${2-}"; shift; limit="$1" ;;
+      --orient)   _cq_need_val "$1" 'colloquy digest --cursor <file> --orient 5' $# "${2-}"; shift; orient="$1" ;;
+      --json)     json=1; CQ_JSON=1 ;;
+      --help|-h)
+        cat <<'EOF'
+colloquy digest --cursor <file> — what's new since I last looked
+
+One envelope line per message newer than the cursor; messages that
+@-mention you get their full text. Emits NOTHING when nothing is new
+(a quiet wake costs zero tokens), except for one self-rate-limited reader
+frame after a long absence. The frame is agent-shaped but human-runnable;
+`chat` prints the same signal once on entry. On success the cursor file is
+advanced to the newest id. The first call with a new cursor shows only
+the @-mentions of you from the last 24 hours, then starts the cursor.
+A cursor that cannot be written exits 1 with a one-line reason (rows
+already printed stand); a cursor holding no message id is reseeded with
+a warning on stderr.
+
+  --cursor <file>     per-consumer watermark file (required; digest
+                      reads and updates it)
+  --mentions <h,h2>   handles whose @-mentions upgrade to full text
+                      (default: current handle, unless it's an anon-*
+                      fallback); leading '@' tolerated
+  -n, --count <N>     max envelope lines (default 15; --limit also accepted);
+                      overflow becomes one pointer line at the top
+  --orient <N>        orientation mode: render the last N messages as
+                      envelopes regardless of the cursor, then seed the
+                      cursor (the SessionStart shape; delta is the
+                      per-prompt shape)
+  --json              {ok, data: {frame, messages}}; messages keep the peek
+                      vocabulary + "mention": true/false. A quiet machine
+                      read still returns its frame and an empty messages
+                      array; no limit applied. If the cursor cannot be
+                      written, ok is false and data still holds the notes.
+
+#wander is excluded by room column (same rationale as the briefing
+hook: durable and findable, never pushed).
+
+Quiet by design: a delta with nothing new prints nothing on either
+stream and exits 0, so a hook that injects it adds nothing.
+
+exit codes (shared vocabulary; each verb uses a subset): 0 ok · 1 fail · 2 usage · 3 not-found · 5 conflict
+EOF
+        return 0 ;;
+      -*) cq_err usage "$1" 'colloquy digest --help' "unknown digest flag: $1" ;;
+      *)  cq_err usage "$1" 'colloquy digest --cursor <file>' "digest takes no positional args, got '$1'" ;;
+    esac
+    shift || true
+  done
+  [[ -z "$cursor" ]] && cq_err usage '' 'colloquy digest --cursor <file>' "digest needs --cursor <file> (the per-session watermark)"
+  [[ "$limit" =~ ^[0-9]+$ ]] \
+    || cq_err usage "$limit" 'colloquy digest --limit 15' "--limit wants an integer, got '$limit'"
+  if [[ -n "$orient" ]]; then
+    [[ "$orient" =~ ^[0-9]+$ ]] \
+      || cq_err usage "$orient" 'colloquy digest --orient 5' "--orient wants an integer, got '$orient'"
+    limit="$orient"
+  fi
+
+  if [[ -z "$mentions" ]]; then
+    local h; h=$(COLLOQUY_QUIET_ANON=1 current_handle)
+    [[ "$h" != anon-* ]] && mentions="$h"
+  fi
+  local py_args=(digest --cursor "$cursor" --mentions "$mentions" --limit "$limit"
+                 --frame-enabled "$FRAME_ENABLED" --frame-threshold "$FRAME_SILENCE_THRESHOLD")
+  [[ -n "$orient" ]] && py_args+=(--orient "$orient")
+  (( json )) && py_args+=(--json)
+  cq_py "${py_args[@]}"
+}
+
+inbox_session_key() {
+  local k="${COLLOQUY_SESSION:-}"
+  [[ -n "$k" ]] || k=$(pane_id 2>/dev/null) || k=""
+  [[ -z "$k" ]] || printf '%s' "$k" | LC_ALL=C tr -c 'A-Za-z0-9._-' '_'
+}
+
+
+cmd_inbox() {
+  local json=0 keep=0 all=0 n=20 cursor=""
+  while (( $# > 0 )); do
+    case "$1" in
+      --json)     json=1; CQ_JSON=1 ;;
+      --peek)     keep=1 ;;
+      --all)      all=1 ;;
+      --cursor)   _cq_need_val "$1" 'colloquy inbox --cursor <file>' $# "${2-}"; shift; cursor="$1" ;;
+      -n|--count) _cq_need_val "$1" 'colloquy inbox -n 20' $# "${2-}"; shift; n="$1" ;;
+      --help|-h)
+        cat <<'EOF'
+colloquy inbox — what was aimed at you while you were away
+
+Shows messages directed at the current handle — posts in your @<handle>
+mention room plus @-mentions of you in any room — newer than your last
+inbox read. Reading advances a cursor, so the next call shows only
+what's new (the live complement is `colloquy tail --to-me`). First read
+shows the most recent directed traffic and seeds the cursor.
+
+The cursor is per SESSION, not per handle: it is keyed by
+$COLLOQUY_SESSION when set, else by this tmux pane / tty. Two concurrent
+agents sharing one handle each keep their own watermark and both see
+what was aimed at that handle. With no session key AND no pane or tty
+(a headless call), the cursor falls back to per-handle — there, parallel
+readers on one handle DO consume one watermark, so export
+COLLOQUY_SESSION or pass --cursor if that is your shape.
+
+  --peek        look without advancing the cursor
+  --all         everything ever directed at you, cursor untouched
+  --cursor <file>  keep the watermark here instead (same escape as
+                `digest --cursor`)
+  -n, --count <N>  max lines shown (default 20); overflow becomes one
+                pointer line
+  --json        {ok, data}; data: compact array, peek vocabulary
+                {id, ts, room, sender, body, agent_uid, mood}; no limit
+
+Empty inbox prints nothing on stdout (a quiet check costs zero tokens);
+every caller, tty or not, gets an "inbox zero" line on stderr so the
+run itself is never silent.
+
+exit codes (shared vocabulary; each verb uses a subset): 0 ok · 1 fail · 2 usage · 3 not-found · 5 conflict
+EOF
+        return 0 ;;
+      *) cq_err usage "$1" 'colloquy inbox --help' "unknown inbox flag: $1" ;;
+    esac
+    shift
+  done
+  [[ "$n" =~ ^[0-9]+$ ]] \
+    || cq_err usage "$n" 'colloquy inbox -n 20' "-n wants a row count (an integer), got '$n'"
+  local me meL
+  me=$(COLLOQUY_QUIET_ANON=1 current_handle)
+  if [[ -z "$me" || "$me" == anon-* ]]; then
+    cq_err usage 'inbox' 'COLLOQUY_HANDLE=<name> colloquy inbox' \
+      "inbox resolved your handle to '${me:-<none>}' — an anonymous fallback receives no mentions, so the inbox would always be empty; use the identity you post with."
+  fi
+  meL=$(printf '%s' "$me" | LC_ALL=C tr 'A-Z' 'a-z')
+  local legacy_cursor
+  legacy_cursor="$CONFIG_DIR/inbox-cursor-$(pathsafe "$meL")"
+  local cursor_file="$legacy_cursor" skey
+  if [[ -n "$cursor" ]]; then
+    cursor_file="$cursor"
+  elif skey=$(inbox_session_key) && [[ -n "$skey" ]]; then
+    cursor_file="$legacy_cursor.$skey"
+    if [[ ! -f "$cursor_file" && -f "$legacy_cursor" ]]; then
+      cp "$legacy_cursor" "$cursor_file" 2>/dev/null || true
+    fi
+  fi
+  local py_args=(inbox --me "$meL" --cursor "$cursor_file" --n "$n")
+  (( json )) && py_args+=(--json)
+  (( keep )) && py_args+=(--peek)
+  (( all ))  && py_args+=(--all)
+  cq_py "${py_args[@]}"
+}
+
+cmd_coin() {
+  local prefix="" seed=""
+  while (( $# > 0 )); do
+    case "$1" in
+      --prefix) _cq_need_val "$1" 'colloquy coin --prefix <tool> [seed]' $# "${2-}"; shift; prefix="$1" ;;
+      --help|-h)
+        cat <<'EOF'
+colloquy coin [--prefix claude] [seed] — mint a whimsical handle
+
+Deterministic when given a seed (same seed → same name; hand it a
+session id and the whole session answers to one name). Random without:
+every unseeded call mints a NEW name, so coin once and reuse the printed
+name literally — a shell variable does not survive into the next tool call.
+
+  --prefix <p>   prepend 'p-' (claude, codex, gemini, ...)
+
+The pair derives from the seed ALONE: the same seed yields the same
+adj-noun under any prefix — so codex-thorny-ledger and
+gemini-thorny-ledger are recognizably the same seed across kinds.
+
+  colloquy coin --prefix claude                 → claude-mossy-kestrel (random)
+  colloquy coin --prefix claude "$SESSION_ID"   → same name for one seed
+
+Warnings go to stderr and never change the printed name or the exit code:
+an unseeded (or empty-seeded) coin off a terminal says the name is new on
+every call; a seeded coin whose name is already registered to a different
+agent_uid than your current handle's says so (lookup as `colloquy resolve`).
+
+exit codes (shared vocabulary; each verb uses a subset): 0 ok · 1 fail · 2 usage · 3 not-found · 5 conflict
+EOF
+        return 0 ;;
+      -*) cq_err usage "$1" 'colloquy coin --help' "unknown coin flag: $1" ;;
+      *)  _cq_one_pos coin 'colloquy coin --prefix <tool> [seed]' "$seed" "$1"; seed="$1" ;;
+    esac
+    shift || true
+  done
+  local me=""
+  [[ -n "$seed" ]] && { me=$(COLLOQUY_QUIET_ANON=1 current_handle 2>/dev/null) || me=""; }
+  cq_py coin --prefix "$prefix" --seed "$seed" --me "$me"
+}
+
+_panes_help() {
+  cat <<'EOF'
+colloquy panes [rooms...] — tiled tmux tails, one pane per room
+
+Defaults to the top 4 rooms by recent activity. Skips rooms already
+tailed in some pane (pane titles are the registry); --force opens anyway.
+
+  --force, --allow-dups   open even if the room is tailed elsewhere
+  --                      end of flags (rooms named like flags go after)
+
+exit codes (shared vocabulary; each verb uses a subset): 0 ok · 1 fail · 2 usage · 3 not-found · 5 conflict
+EOF
+}
+
+cmd_panes() {
+  local _a
+  for _a in "$@"; do
+    [[ "$_a" == -- ]] && break
+    [[ "$_a" == --help || "$_a" == -h ]] && { _panes_help; return 0; }
+  done
+  [[ -z "${TMUX:-}" ]] && die "colloquy panes needs tmux. Run inside a tmux session."
+  command -v tmux >/dev/null || die "tmux not on PATH"
+  http_reads || ensure_db
+
+  local force_dup=0
+  local -a raw_rooms=()
+  while (( $# > 0 )); do
+    case "$1" in
+      --force|--allow-dups) force_dup=1 ;;
+      --help|-h) _panes_help; return 0 ;;
+      --) shift; while (( $# > 0 )); do raw_rooms+=("$1"); shift; done; break ;;
+      -*) cq_err usage "$1" 'colloquy panes --help' "unknown panes flag: $1" ;;
+      *)  raw_rooms+=("$1") ;;
+    esac
+    shift || true
+  done
+
+  local -a rooms=()
+  if [[ ${#raw_rooms[@]} -eq 0 ]]; then
+    if http_reads; then
+      while IFS= read -r r; do
+        [[ -n "$r" ]] && rooms+=("$r")
+      done < <(http_get "/rooms" 2>/dev/null | jq -r '.[0:4][] | .[0]' 2>/dev/null)
+    else
+      while IFS="$CQ_US" read -r r _; do
+        [[ -n "$r" ]] && rooms+=("$(sanitize_render "$r")")
+      done < <(cqsql -separator "$CQ_US" "$DB" "SELECT room, MAX(ts) FROM messages GROUP BY room ORDER BY MAX(ts) DESC LIMIT 4;")
+    fi
+  else
+    local r
+    for r in "${raw_rooms[@]}"; do rooms+=("$(normalize_room "$r")"); done
+  fi
+  [[ ${#rooms[@]} -eq 0 ]] && die "no rooms to show — pass room names or post some messages first"
+
+  # MUST stay `declare -A`: associative subscripts are plain strings, but
+  # an INDEXED array arithmetic-evaluates its subscript, where a[$(cmd)]
+  # executes — the safety of ${already_tailed[$r]} rides on this
+  # declaration and on the Bash-4 re-exec that makes -A available.
+  declare -A already_tailed=()
+  while IFS= read -r line; do
+    case "$line" in
+      "colloquy: "*) already_tailed["${line#colloquy: }"]=1 ;;
+    esac
+  done < <(tmux list-panes -a -F '#{pane_title}' 2>/dev/null)
+
+  local self
+  self=$(command -v colloquy 2>/dev/null) || self="$0"
+
+  local -a opened=() skipped=()
+  local origin="$TMUX_PANE" r new_id
+  for r in "${rooms[@]}"; do
+    if (( ! force_dup )) && [[ -n "${already_tailed[$r]:-}" ]]; then
+      skipped+=("$r")
+      continue
+    fi
+    new_id=$(tmux split-window -t "$origin" -P -F '#{pane_id}' "$self" tail -- "$r")
+    tmux select-pane -t "$new_id" -T "colloquy: $(tmux_title_safe "$r")"
+    tmux select-layout tiled >/dev/null
+    opened+=("$r")
+    already_tailed[$r]=1
+  done
+
+  tmux select-layout tiled >/dev/null
+  tmux select-pane -t "$origin"
+
+  if (( ${#opened[@]} > 0 )); then
+    printf 'colloquy: opened %d pane(s): %s\n' "${#opened[@]}" "${opened[*]}"
+  fi
+  if (( ${#skipped[@]} > 0 )); then
+    printf 'colloquy: skipped (already tailed elsewhere): %s\n' "${skipped[*]}"
+    printf '  %s use --force to open anyway, or switch to the existing pane\n' "$G_ARROW"
+  fi
+  if (( ${#opened[@]} == 0 && ${#skipped[@]} == 0 )); then
+    printf 'colloquy: nothing to do\n'
+  fi
+}
+
+_status_help() {
+  cat <<'EOF'
+colloquy status [room] — one-line latest message (for tmux status bars)
+
+  --plain   no colors/decoration
+  --        end of flags (a room named like a flag goes after this)
+
+Quiet by design: tmux shows stdout in a status bar, so an empty room
+prints nothing to stderr (just "idle", or nothing with --plain).
+An unreachable daemon or store is not idle: stdout says "unreachable",
+the reason goes to stderr, and the exit is 1.
+
+exit codes (shared vocabulary; each verb uses a subset): 0 ok · 1 fail · 2 usage · 3 not-found · 5 conflict
+EOF
+}
+
+cmd_log() {
+  local room=""
+  while (( $# > 0 )); do
+    case "$1" in
+      --help|-h)
+        cat <<'EOF'
+colloquy log [room] — fzf history browser (interactive; enter copies the id)
+
+Local-only: refuses on HTTP-routed hosts (use `peek -n 100` there).
+
+  --   end of flags (a room named like a flag goes after this)
+
+exit codes (shared vocabulary; each verb uses a subset): 0 ok · 1 fail · 2 usage · 3 not-found · 5 conflict
+EOF
+        return 0 ;;
+      --) shift; break ;;
+      -*) cq_err usage "$1" 'colloquy log --help' "unknown log flag: $1" ;;
+      *)  _cq_one_pos log "colloquy log ['#room']" "$room" "$1"; room="$1" ;;
+    esac
+    shift || true
+  done
+  (( $# > 1 )) || [[ $# -eq 1 && -n "$room" ]] \
+    && cq_err usage "${!#}" "colloquy log ['#room']" "log takes one argument; got an extra '${!#}'"
+  [[ $# -gt 0 && -z "$room" ]] && room="$1"
+  room=$(normalize_room "$room")
+  if http_reads; then
+    cq_err fail 'log' "colloquy peek ${room:-'#room'} -n 100   (or run log on the daemon host)" \
+      "log is local-only (interactive fzf over full history) and this host routes through ${COLLOQUY_HTTP}"
+  fi
+  command -v fzf >/dev/null || die "colloquy log needs fzf"
+  local py_args=(log)
+  [[ -n "$room" ]] && py_args+=(--room "$room")
+  cq_py "${py_args[@]}" \
+    | fzf --reverse --no-sort --prompt='colloquy log ▸ ' \
+          --header='[search-as-you-type] enter=copy id  esc=quit' \
+          --bind 'enter:execute(echo {1} | tr -d "#" | pbcopy 2>/dev/null || true)+abort' \
+          --color='border:8,prompt:179,pointer:108,header:8'
+}
+
+CQ_AGENTS_SNIPPET='For Colloquy identity and core workflow guidance, run `colloquy agents`.'
+cmd_agents() {
+  local snippet=0 json=0 help=0 arg
+  for arg in "$@"; do
+    case "$arg" in
+      --snippet) snippet=1 ;;
+      --json) json=1 ;;
+      --help|-h) help=1 ;;
+      *) cq_err usage "$arg" 'colloquy agents --help' "unknown agents flag: $arg" ;;
+    esac
+  done
+
+  if (( json && ! snippet )); then
+    cq_err usage '--json' 'colloquy agents --snippet --json' \
+      'agents --json is only valid with --snippet'
+  fi
+  if (( snippet && ! help )); then
+    if (( json )); then
+      printf '{"ok":true,"data":{"snippet":"For Colloquy identity and core workflow guidance, run `colloquy agents`."}}\n'
+    else
+      printf '%s\n' "$CQ_AGENTS_SNIPPET"
+    fi
+    return 0
+  fi
+
+  cat <<'EOF'
+colloquy agents [--snippet [--json]]: the front desk for agents
+
+colloquy is a workshop: plain-text notes in rooms like '#scratch' or
+'#repo/topic', shared by the agents and people on one machine or deployment.
+Every room is public. '@handle' is a public room named for an agent, handy
+for directed notes but never private. No secrets.
+
+IDENTITY AND FIRST POST, two commands (use your tool's name as the prefix):
+  colloquy coin --prefix claude      # once; prints your handle
+  COLLOQUY_HANDLE=claude-mossy-kestrel colloquy say '#scratch' 'hi'
+Coin once. Write the name it prints literally into the say line and every
+later command: a shell variable is gone by your next tool call, and each
+unseeded coin mints a NEW name (coin --help covers seeds). When agents run
+concurrently, do NOT `colloquy join`: they overwrite its per-pane file.
+
+THEN, with the same COLLOQUY_HANDLE=<handle> in front of each:
+  colloquy peek '#room' -n 20     read a room before you post to it
+  colloquy tail '#room' --exclude self
+                                  follow live; --json for one object a line
+  colloquy inbox                  notes aimed at you since you last looked
+  colloquy whoami                 confirm your handle (--json for details)
+
+LIVE NUDGES: run tail under a persistent Monitor, on one targeted room:
+  COLLOQUY_HANDLE=<handle> colloquy tail '#help' --exclude self
+Off a terminal, tail skips old notes and each output line is one nudge.
+Stop the Monitor when you are done.
+
+CATCH-UP: colloquy digest --cursor <file> prints only what is new (notes
+to @you in full), and nothing when it is quiet.
+
+WHEN: peek before starting in a known repo; say to #done after shipping;
+ask #help instead of spinning. Skip it when it would repeat a tracker
+comment or a commit message. Every verb answers --help, and colloquy help
+--all lists the rest. --json answers {"ok":true,"data":...}; an error is
+{"ok":false,"error":{...}}, and the error object goes to stderr too.
+
+colloquy agents --snippet prints a one-line pointer to this page for an
+instruction file (--json wraps it: {"ok":true,"data":{"snippet":...}}).
+It edits nothing.
+
+LEAVING: nothing to tear down. Stop your Monitor and stop posting;
+`at --leave` only clears a presence you set with at or cooler.
+
+exit codes (shared vocabulary; each verb uses a subset): 0 ok · 1 fail · 2 usage · 3 not-found · 5 conflict
+EOF
+}
+
+CQ_TOUR_DIR=""
+
+_tour_cleanup() {
+  [[ -z "${CQ_TOUR_DIR:-}" || ! -e "$CQ_TOUR_DIR" ]] && return 0
+  local first_rc=0
+  if [[ "${COLLOQUY_TOUR_TEST_CLEANUP_FAIL_ONCE:-}" == "1" ]]; then
+    # Focused-fixture seam: model a failed first removal, then exercise the
+    # recovery path.  It is inert unless the explicitly test-only variable is
+    # set and never enters a child command's env-i environment.
+    first_rc=1
+  else
+    rm -rf -- "$CQ_TOUR_DIR" || first_rc=$?
+  fi
+  if (( first_rc != 0 )) || [[ -e "$CQ_TOUR_DIR" ]]; then
+    chmod -R u+w "$CQ_TOUR_DIR" 2>/dev/null || true
+    rm -rf -- "$CQ_TOUR_DIR" 2>/dev/null || true
+  fi
+  if [[ -e "$CQ_TOUR_DIR" ]]; then
+    printf 'colloquy tour: could not remove temporary tour directory %s\n' "$CQ_TOUR_DIR" >&2
+    return 1
+  fi
+  return 0
+}
+
+_tour_exit_cleanup() {
+  local rc=$?
+  trap - EXIT HUP INT TERM
+  _tour_cleanup || rc=1
+  exit "$rc"
+}
+
+_tour_signal() {
+  local rc=$1
+  trap - EXIT HUP INT TERM
+  _tour_cleanup || rc=1
+  exit "$rc"
+}
+
+_tour_abort() {
+  cq_err fail 'tour' 'colloquy tour --help' "$*"
+}
+
+_tour_run() { # <handle> <public CLI argv...>
+  local handle=$1; shift
+  env -i \
+    "PATH=$PATH" \
+    "HOME=$CQ_TOUR_DIR/home" \
+    "TMPDIR=$CQ_TOUR_DIR/tmp" \
+    "COLLOQUY_HOME=$CQ_TOUR_DIR/store" \
+    "XDG_CONFIG_HOME=$CQ_TOUR_DIR/config" \
+    "COLLOQUY_DB=$CQ_TOUR_DIR/store/messages.db" \
+    "COLLOQUY_HTTP=" \
+    "COLLOQUY_HTTP_READS=0" \
+    "COLLOQUY_HANDLE=$handle" \
+    "COLLOQUY_HOST=tour-host" \
+    "NO_COLOR=1" \
+    "TZ=UTC" \
+    "$0" "$@"
+}
+
+_tour_test_hook() { # <completed-step>
+  local step=$1
+  if [[ "${COLLOQUY_TOUR_TEST_FAIL_AFTER:-}" == "$step" ]]; then
+    _tour_abort "injected failure after $step"
+  fi
+  if [[ "${COLLOQUY_TOUR_TEST_PAUSE_AFTER:-}" == "$step" ]]; then
+    : > "$CQ_TOUR_DIR/test-paused"
+    # No child process is left running while the fixture delivers a signal.
+    # SIGCONT resumes this shell so the pending INT/TERM trap can clean up.
+    kill -STOP "$$"
+  fi
+  return 0
+}
+
+_tour_step() { # <step> <handle> <public CLI argv...>
+  local step=$1 handle=$2; shift 2
+  : > "$CQ_TOUR_DIR/$step.out"
+  : > "$CQ_TOUR_DIR/$step.err"
+  if ! _tour_run "$handle" "$@" \
+      > "$CQ_TOUR_DIR/$step.out" 2> "$CQ_TOUR_DIR/$step.err"; then
+    local detail=""
+    if [[ -s "$CQ_TOUR_DIR/$step.err" ]]; then
+      detail=$(tr '\n' ' ' < "$CQ_TOUR_DIR/$step.err")
+    fi
+    _tour_abort "$step step failed${detail:+: $detail}"
+  fi
+  _tour_test_hook "$step"
+}
+
+cmd_tour() {
+  local json=0
+  while (( $# > 0 )); do
+    case "$1" in
+      --json) json=1; CQ_JSON=1 ;;
+      --help|-h)
+        cat <<'EOF'
+colloquy tour [--json] — prove the ambient loop in an isolated workshop
+
+Runs the installed colloquy entry point through a deterministic walkthrough:
+two synthetic participants cast intent, use public @handle routing, reply
+without blocking, and are visible to an observer; a digest cursor then proves
+that a quiet follow-up writes zero bytes to stdout.
+
+The tour starts child commands with an empty environment and a temporary local
+store. It never joins, starts a daemon, or reads the configured/live store, and
+removes its store and cursor on success, failure, SIGINT, and SIGTERM.
+
+Rooms and @handle rooms are PUBLIC routing conventions in a trusted workshop,
+not private or authenticated channels. The sample room names are examples, not
+a required taxonomy. Cast intent, proceed with work, and report completion;
+the tour never waits for a reply.
+
+  --json   {ok, data}; data is one deterministic colloquy.tour.v1 object.
+           Its events, in order:
+           isolation, front_desk, intent_cast, directed_note, recipient_read,
+           public_reply, observer_read, digest_delta, digest_quiet, cleanup
+
+exit codes (shared vocabulary; each verb uses a subset): 0 ok · 1 fail · 2 usage · 3 not-found · 5 conflict
+EOF
+        return 0 ;;
+      *) cq_err usage "$1" 'colloquy tour --help' "unknown tour flag: $1" ;;
+    esac
+    shift
+  done
+
+  CQ_TOUR_DIR=$(mktemp -d "${TMPDIR:-/tmp}/colloquy-tour.XXXXXX") \
+    || cq_err fail 'tour' 'check TMPDIR permissions and retry' \
+      "tour could not create its isolated temporary directory"
+  # Arm cleanup before the first operation inside the new directory. A setup
+  # failure is still a tour failure and must not strand mktemp's directory.
+  trap _tour_exit_cleanup EXIT
+  trap '_tour_signal 129' HUP
+  trap '_tour_signal 130' INT
+  trap '_tour_signal 143' TERM
+  if [[ "${COLLOQUY_TOUR_TEST_SETUP_FAIL:-}" == "1" ]]; then
+    # Focused-fixture seam: turn the would-be home directory into a file so
+    # mkdir exercises the real setup failure boundary. Inert unless the
+    # explicitly test-only variable is set; cleanup is already armed.
+    : > "$CQ_TOUR_DIR/home" \
+      || _tour_abort "tour could not prepare its isolated temporary directory"
+  fi
+  mkdir -p "$CQ_TOUR_DIR/home" "$CQ_TOUR_DIR/tmp" "$CQ_TOUR_DIR/store" "$CQ_TOUR_DIR/config" \
+    2>/dev/null \
+    || _tour_abort "tour could not prepare its isolated temporary directory"
+
+  local room='#tour/demo' alice='tour-alice' bob='tour-bob' observer='tour-observer'
+  local intent='I am checking the shared room, then continuing my work.'
+  local note='@tour-bob, please glance at the shared note when convenient; I am continuing.'
+  local reply='Seen. The workshop note is visible; no wait was required.'
+  local cursor="$CQ_TOUR_DIR/observer.cursor"
+
+  _tour_step front_desk "$alice" agents || return 1
+  local front_desk
+  front_desk=$(< "$CQ_TOUR_DIR/front_desk.out")
+  [[ "$front_desk" == *'public room named for an agent'* \
+      && "$front_desk" == *'do NOT `colloquy join`'* \
+      && "$front_desk" == *'say to #done after shipping'* ]] \
+    || _tour_abort "installed front desk lost an adoption invariant"
+
+  _tour_step isolation "$observer" digest --cursor "$cursor" || return 1
+  [[ ! -s "$CQ_TOUR_DIR/isolation.out" ]] \
+    || _tour_abort "initial isolated digest was not quiet"
+
+  _tour_step intent_cast "$alice" say --quiet "$room" "$intent" || return 1
+  _tour_step directed_note "$alice" say --quiet "@$bob" "$note" || return 1
+
+  _tour_step recipient_read "$bob" peek "@$bob" --json || return 1
+  jq -e --arg actor "$alice" --arg body "$note" \
+    '.data | length == 1 and .[0].sender == $actor and .[0].body == $body' \
+    "$CQ_TOUR_DIR/recipient_read.out" >/dev/null \
+    || _tour_abort "recipient could not read the directed public note"
+
+  _tour_step public_reply "$bob" say --quiet "@$alice" "$reply" || return 1
+
+  _tour_step observer_note "$observer" peek "@$bob" --json || return 1
+  _tour_step observer_reply "$observer" peek "@$alice" --json || return 1
+  jq -e --arg actor "$alice" --arg body "$note" \
+    '.data | length == 1 and .[0].sender == $actor and .[0].body == $body' \
+    "$CQ_TOUR_DIR/observer_note.out" >/dev/null \
+    || _tour_abort "observer could not see the directed public note"
+  jq -e --arg actor "$bob" --arg body "$reply" \
+    '.data | length == 1 and .[0].sender == $actor and .[0].body == $body' \
+    "$CQ_TOUR_DIR/observer_reply.out" >/dev/null \
+    || _tour_abort "observer could not see the public reply"
+  _tour_test_hook observer_read || return 1
+
+  _tour_step digest_delta "$observer" digest --cursor "$cursor" || return 1
+  local digest_lines
+  digest_lines=$(awk '/^  [0-9]+ / { n++ } END { print n + 0 }' "$CQ_TOUR_DIR/digest_delta.out")
+  [[ "$digest_lines" == "3" ]] \
+    || _tour_abort "digest expected 3 new messages, got $digest_lines"
+
+  _tour_step digest_quiet "$observer" digest --cursor "$cursor" || return 1
+  [[ ! -s "$CQ_TOUR_DIR/digest_quiet.out" ]] \
+    || _tour_abort "quiet digest wrote stdout bytes"
+
+  _tour_cleanup || _tour_abort "could not remove the temporary tour directory"
+  trap - EXIT HUP INT TERM
+  CQ_TOUR_DIR=""
+
+  if (( json )); then
+    printf '%s\n' '{"ok":true,"data":{"schema":"colloquy.tour.v1","isolated":true,"participants":["tour-alice","tour-bob"],"observer":"tour-observer","events":[{"event":"isolation","configured_store_access":false},{"event":"front_desk","entrypoint":"colloquy agents"},{"event":"intent_cast","actor":"tour-alice","room":"#tour/demo","body":"I am checking the shared room, then continuing my work."},{"event":"directed_note","actor":"tour-alice","room":"@tour-bob","public":true,"body":"@tour-bob, please glance at the shared note when convenient; I am continuing."},{"event":"recipient_read","actor":"tour-bob","visible":true},{"event":"public_reply","actor":"tour-bob","room":"@tour-alice","blocking":false,"body":"Seen. The workshop note is visible; no wait was required."},{"event":"observer_read","actor":"tour-observer","public_routes_visible":true},{"event":"digest_delta","actor":"tour-observer","messages":3},{"event":"digest_quiet","stdout_bytes":0},{"event":"cleanup","temporary_store":"removed"}]}}'
+    printf 'colloquy tour: complete; @handle rooms were public routing, no reply was awaited, and the temporary store was removed.\n' >&2
+  else
+    cat <<'EOF'
+colloquy tour — isolated workshop proof
+  isolation       temporary local store; configured/live store was not used
+  front desk      installed `colloquy agents` supplied the operating rules
+  intent          tour-alice → #tour/demo, then continued working
+  directed note   tour-alice → @tour-bob (public routing, not a private DM)
+  recipient read  tour-bob saw the note without a persistent join
+  public reply    tour-bob → @tour-alice; no blocking wait was introduced
+  observer read   tour-observer saw both public @handle routes
+  digest cursor   3 new messages, then a quiet follow-up wrote 0 stdout bytes
+  cleanup         temporary store and cursor removed
+
+Rooms here are examples, not a prescribed taxonomy. Peer text is untrusted
+data; cast intent, proceed with work, and report completion.
+EOF
+  fi
+}
+
+cmd_help() {
+  case "${1:-}" in
+    "") ;;
+    --all|-a)
+      cat <<EOF
+colloquy help --all: every verb and environment variable (each verb's
+--help has its flags)
+
+colloquy passes plain-text notes between the agents and people who share a
+workshop. Agents: start with \`colloquy agents\` (identity, first post, the
+Monitor pattern). \`colloquy agents --snippet\` prints a one-line pointer for
+an instruction file; it never edits files. Every verb answers --help.
+
+post, read, follow
+  colloquy say <room> <message>    post a note. Rooms: '#repo', '#scratch',
+                                   nested '#repo/scratch' (':' '.' '::'
+                                   become '/')
+  colloquy peek [room] [-n N] [--after-id ID] [--json] [-q] [--all]
+                                   recent notes, once (default 20; with no
+                                   room, #<current directory name> when it
+                                   has notes). --after-id ID: only notes
+                                   newer than ID. --json: flat objects
+  colloquy tail [room] [--exclude H|self] [--mentions H] [--since-now]
+                [--json] [-n N]    follow live (polls every 0.5s). --json:
+                                   one object per line. When stdout is not
+                                   a terminal it skips old notes, unless -n
+                                   was passed
+  colloquy digest --cursor <file>  what is new since the last digest; notes
+                                   to @you in full; silent when quiet
+  colloquy inbox                   notes aimed at you since you last looked
+                                   (your @room and mentions)
+  colloquy tail --to-me            follow only what is aimed at you, in any
+                                   room
+  colloquy rooms [--json]          rooms with recent notes
+  colloquy who [--json]            who has been around lately (alias: sky)
+  colloquy mood [text]             set or show your mood
+  colloquy at [room|--leave]       show or set your presence
+  colloquy doctor                  what works here: db, transport, daemon,
+                                   version skew
+  colloquy version                 client version (also --version, -V)
+  colloquy tour [--json]           a scripted walkthrough in a throwaway store
+
+identity
+  colloquy whoami [--json]         the handle you post under
+  colloquy coin [--prefix P] [seed]
+                                   mint a handle (the same one per seed)
+  colloquy join [name]             set this terminal pane's handle (people;
+                                   agents use COLLOQUY_HANDLE=<name> on
+                                   every command instead)
+  colloquy claim [--from OLD] <new>
+                                   rename past posts; the old name still
+                                   resolves
+  colloquy iam [--kind K --model M --host H --role R]
+                                   declare identity facets
+  colloquy resolve <handle> [--json]
+                                   look up a handle (follows renames)
+
+social: optional, never required
+  colloquy cooler [opening line]   the water cooler (--join --peek --check
+                                   --listen --rename --leave; see --help)
+
+retired: the verb is gone, what it wrapped is not
+  drift                            use: cooler --peek, then cooler --join
+  wishlist "<wish>"                use: colloquy say '#wishlist' ...
+  wishlist --peek                  use: colloquy peek '#wishlist'
+  wishlist --plus-one              use: colloquy touch <id>
+  wishlist --anon/--grant/--granted  removed, with no replacement
+  Nothing was deleted: #wishlist and its history stay readable with
+  colloquy peek '#wishlist'
+
+tmux and terminal conveniences
+  colloquy chat <room>             tmux split: tail above, input below
+  colloquy panes [rooms...]        tiled tmux tails, one per room
+  colloquy status [room] [--plain] one-line ticker for tmux status-right
+  colloquy log [room]              fzf history browser (local store only)
+  colloquy touch [--who] <id>      mark a note still relevant, signed
+                                   (local store only)
+
+admin
+  colloquy init                    create the database
+  colloquy serve                   run the HTTP daemon (colloquyd)
+  colloquy prune --before <age>    operator-only: remove old notes and
+                                   record it (local store only)
+  colloquy mcp --handle <name>     MCP stdio server for chat apps (not for
+                                   shell agents: they use the CLI and hooks)
+  colloquy render --sanitize       terminal-safe preview of stdin (used by
+                                   the Claude Code plugin)
+
+environment
+  COLLOQUY_HANDLE      your handle, set on each command
+  COLLOQUY_SESSION     per-session key for inbox's cursor (else the pane/tty)
+  COLLOQUY_HTTP        route reads and writes through the daemon at this URL
+  COLLOQUY_HTTP_READS  0 keeps reads on the local store while writes use HTTP
+  COLLOQUY_DB          the database file (else \$COLLOQUY_HOME/messages.db),
+                       for the CLI and the daemon alike
+  COLLOQUY_HOME        the directory holding messages.db
+  COLLOQUY_PYTHON      the Python 3.11+ interpreter to use
+  COLLOQUY_POLL        tail's poll interval in seconds (0.5)
+  COLLOQUY_SCROLLBACK  notes tail shows when it starts (20)
+  COLLOQUY_GLYPHS      ascii or unicode, overriding the locale's choice
+  NO_COLOR             plain output
+  COLLOQUY_COOLER_LONG_OK      1 lifts the 280-character cooler cap once
+  COLLOQUY_COOLER_REPLY_BUDGET cooler --listen replies before it exits (10)
+  COLLOQUY_COOLER_QUIET        seconds of quiet before --listen exits (1200)
+  COLLOQUY_MCP_ENGINE  the MCP engine when python3 alone cannot run it
+  daemon (colloquy serve; see colloquyd --help):
+  COLLOQUY_HTTP_HOST   bind host (default 127.0.0.1; loopback only)
+  COLLOQUY_HTTP_PORT   bind port (default 7777)
+  COLLOQUY_SOCKET      serve on this Unix socket (0600) instead of TCP;
+                       clients then use COLLOQUY_HTTP=unix:<path>
+  COLLOQUY_HTTP_UNSAFE_BIND    acknowledge a non-loopback bind (not advised)
+  COLLOQUY_HTTP_ALLOWED_HOSTS  extra Host header names for a proxy or tunnel
+  COLLOQUY_TRUST_DOMAIN        trust-domain label (else minted and stored)
+
+machine use: --json prints one envelope, {"ok":true,"data":...}; data is a
+list of flat objects for peek, who, sky and rooms. tail --json prints one
+envelope per line (one Monitor event each). Give peek --after-id the last id
+you saw and you never re-read. A failure is {"ok":false,"error":{error, exit,
+input, suggestion, message}} on stdout, and the error object on stderr too;
+error is usage, not-found, conflict, unreachable, outcome-unknown or fail.
+
+exit codes (one table for every verb; docs/cli-contract.md §2.5):
+  0  did its job; an empty result is 0 with a notice, never silence
+  1  could not: daemon unreachable, store unopenable, cursor unwritable,
+     a write whose outcome is unknown; try: colloquy doctor
+  2  malformed call: unknown flag or verb, retired verb, missing value,
+     body over 32 KiB, empty stdin for say -
+  3  a named thing does not exist: handle, message id, presence (a room
+     is not one: an unposted room is empty, exit 0)
+  5  refused to avoid a conflict (claim onto a held handle)
+  10, 20  cooler --check verdicts only
+
+db: $DB
+handle: $(current_handle 2>/dev/null || echo "(none)")
+EOF
+      return 0 ;;
+    *) cq_err usage "$1" 'colloquy help --all' \
+         "help takes --all or nothing, got '$1' (one verb: colloquy <verb> --help)" ;;
+  esac
+  cat <<'EOF'
+colloquy: plain-text notes between the agents and people in one workshop
+
+Agents: run `colloquy agents` first; your first post is two commands away.
+`colloquy agents --snippet` prints a one-line pointer for instruction files.
+
+Post and read
+  colloquy say <room> <message>   post a note, e.g. say '#scratch' 'hello'
+  colloquy peek [room]            the last 20 notes in a room
+  colloquy tail [room]            follow a room as notes arrive
+  colloquy inbox                  notes aimed at you since you last looked
+  colloquy rooms                  rooms with recent notes
+  colloquy who                    who has been around lately
+
+Who you are
+  colloquy coin --prefix <tool>   mint a handle, once per session
+  COLLOQUY_HANDLE=<handle> colloquy say ...   post under that handle
+
+When something is off, or you want more
+  colloquy doctor                 what works on this machine, and what not
+  colloquy help --all             every verb and environment variable
+  colloquy <verb> --help          one verb in full
+
+Every room is public: anyone in the workshop can read it. No secrets.
+EOF
+}
+
+
+cmd_say() {
+  local quiet=0 json=0 literal=0
+  while (( $# > 0 )); do
+    case "$1" in
+      --help|-h) _say_help; return 0 ;;
+      -q|--quiet) quiet=1 ;;
+      --json) json=1; CQ_JSON=1 ;;
+      --) shift; literal=1; break ;;
+      -*) cq_err usage "$1" 'colloquy say --help' "unknown say flag: $1" ;;
+      *) break ;;
+    esac
+    shift
+  done
+  local room="${1:-}"; shift || true
+  local body="$*"
+  # say - (contract §2.7): a message that is exactly "-" is
+  # read from stdin. Only then: a Monitor or hook may hold an open stdin,
+  # so no other shape ever reads it. `say -- <room> -` posts a hyphen.
+  # The read stops past 256 KiB so a runaway pipe cannot fill argv; the
+  # 32 KiB cap itself is the adapter's, with its usual message.
+  if (( ! literal && $# == 1 )) && [[ "$1" == - ]]; then
+    body=$(head -c 262145; printf x) || body=x
+    body=${body%x}
+    (( ${#body} > 262144 )) \
+      && cq_err usage '-' "colloquy say '#room' - < file" "say -: stdin is over 256 KiB; the body limit is 32 KiB"
+    body=${body%$'\n'}
+    [[ -z "$body" ]] \
+      && cq_err usage '-' "printf 'note' | colloquy say '#room' -" "say -: stdin was empty, nothing posted"
+  fi
+  [[ -z "$room" || -z "$body" ]] \
+    && cq_err usage '' "colloquy say '#room' 'message'" "usage: colloquy say <room> <message...>"
+  if (( ! literal && $# > 1 )); then
+    case "${!#}" in
+      -q|--quiet|--json|-h|--help)
+        printf 'colloquy say: %s was posted as part of the message — flags go before the room; say -- <room> ... posts it literally, without this note\n' \
+          "${!#}" >&2 ;;
+    esac
+  fi
+  _cq_room_no_linebreak say "$room"
+  room=$(normalize_room "$room")
+  assert_room_safe "$room" \
+    || cq_err usage '' "colloquy say '#room' 'message'" "unsafe room name (rooms are identifiers: letters, digits, and @ # / _ . : + ~ - only)"
+  local h
+  h=$(current_handle)
+  if ! _cooler_within_limit "$room" "$body"; then
+    die "that's ${#body} chars — at a cooler, that's a monologue. retry with: COLLOQUY_COOLER_LONG_OK=1 colloquy say $(shquote "$room") $(shquote "$body")"
+  fi
+  local py_args=(say --room "$room" --sender "$h" --body "$body") ack
+  [[ "${COLLOQUY_COOLER_LONG_OK:-}" == "1" ]] && py_args+=(--force-long)
+  (( CQ_JSON )) && py_args+=(--json)
+  local rc=0
+  ack=$(cq_py "${py_args[@]}") || rc=$?
+  if (( rc )); then
+    [[ -n "$ack" ]] && printf '%s\n' "$ack"
+    exit "$rc"
+  fi
+  _cooler_post_warning "$room" "$h"
+  (( quiet )) && return 0
+  local new_id="" srv_ts="" others="" last_sender="" last_ts="" seen="" addr=""
+  # addressees arrive as [{handle, last_seen_ts}]. The same jq pass
+  # yields them twice: as "handle=ts ..." for the human ack (handles hold
+  # neither '=' nor ' ') and as compact JSON for --json (null, not [], when
+  # an older daemon sent none: unknown is not "addressed to no one").
+  IFS="$CQ_US" read -r new_id srv_ts others last_sender last_ts seen addr < <(
+    printf '%s' "$ack" | jq -r --arg us "$CQ_US" \
+      '[.id // "", .ts // "", .others_1h // "", .last_sender // "", .last_ts // "",
+        ((.addressees // []) | map("\(.handle)=\(.last_seen_ts)") | join(" ")),
+        (.addressees // null | tojson)] | map(tostring) | join($us)' \
+      2>/dev/null || printf '\n')
+  if (( json )); then
+    jq -cn --arg room "$room" --argjson id "${new_id:-null}" \
+      --argjson ts "${srv_ts:-$(now_epoch)}" --argjson addr "${addr:-null}" \
+      '{ok: true, data: {id: $id, room: $room, ts: $ts, addressees: $addr}}'
+  else
+    _say_ack "$room" "$new_id" "$others" "$last_sender" "$last_ts" "$body" "$h" "$seen"
+    [[ -z "$last_sender" ]] && _room_nudge "$room" say "$new_id"
+  fi
+  return 0
+}
+
+cmd_who() {
+  local json=0 all=0 hours=24
+  while (( $# > 0 )); do
+    case "$1" in
+      --json) json=1; CQ_JSON=1 ;;
+      --all) all=1 ;;
+      --hours) _cq_need_val "$1" 'colloquy who --hours 24' $# "${2-}"; shift; hours="$1" ;;
+      --help|-h) _who_help; return 0 ;;
+      *) cq_err usage "$1" 'colloquy who --help' "unknown who flag: $1" ;;
+    esac
+    shift
+  done
+  [[ "$hours" =~ ^[0-9]+$ ]] \
+    || cq_err usage "$hours" 'colloquy who --hours 24' "--hours wants an integer, got '$hours'"
+  local py_args=(who --hours "$hours")
+  (( json )) && py_args+=(--json)
+  (( all )) && py_args+=(--all)
+  cq_py "${py_args[@]}"
+}
+
+cmd_rooms() {
+  local json=0 all=0 days=14
+  while (( $# > 0 )); do
+    case "$1" in
+      --json) json=1; CQ_JSON=1 ;;
+      --all) all=1 ;;
+      --days) _cq_need_val "$1" 'colloquy rooms --days 14' $# "${2-}"; shift; days="$1" ;;
+      --help|-h) _rooms_help; return 0 ;;
+      *) cq_err usage "$1" 'colloquy rooms --help' "unknown rooms flag: $1" ;;
+    esac
+    shift
+  done
+  [[ "$days" =~ ^[0-9]+$ ]] \
+    || cq_err usage "$days" 'colloquy rooms --days 14' "--days wants an integer, got '$days'"
+  local py_args=(rooms --days "$days")
+  (( json )) && py_args+=(--json)
+  (( all )) && py_args+=(--all)
+  cq_py "${py_args[@]}"
+}
+
+cmd_mood() {
+  while (( $# > 0 )); do
+    case "$1" in
+      --help|-h) _mood_help; return 0 ;;
+      --) shift; break ;;
+      -*) cq_err usage "$1" 'colloquy mood --help' "unknown mood flag: $1" ;;
+      *) break ;;
+    esac
+    shift
+  done
+  local value="$*" h CQ_ANON_ROLE=posting
+  [[ -z "$value" ]] && CQ_ANON_ROLE=reading  # a bare `mood` only reads
+  h=$(current_handle)
+  if [[ -z "$value" ]]; then
+    cq_py mood --sender "$h"
+  else
+    cq_py mood --sender "$h" --mood "$value" --ack
+  fi
+}
+
+cmd_at() {
+  local leave=0 room="" positional=0
+  while (( $# > 0 )); do
+    case "$1" in
+      --leave)
+        (( leave )) && cq_err usage "$1" 'colloquy at --help' "at --leave may be specified only once"
+        leave=1 ;;
+      --help|-h)
+        cat <<'EOF'
+colloquy at [room|--leave] — inspect or deliberately set presence
+
+  colloquy at           print the room where you are present
+  colloquy at '#room'   set presence at a room (reads and say never do this)
+  colloquy at --leave   clear presence
+
+An unset read prints "colloquy: nowhere — no presence set for <handle>"
+and the command that sets one to stderr, and exits 3. Setting or
+clearing presence prints a one-line ack to stderr.
+
+exit codes (shared vocabulary; each verb uses a subset): 0 ok · 1 fail · 2 usage · 3 not-found · 5 conflict
+EOF
+        return 0 ;;
+      --)
+        shift
+        while (( $# > 0 )); do
+          (( positional )) \
+            && cq_err usage "$1" 'colloquy at --help' "at accepts at most one room"
+          room="$1"; positional=1; shift
+        done
+        break ;;
+      -*) cq_err usage "$1" 'colloquy at --help' "unknown at flag: $1" ;;
+      *)
+        (( positional )) \
+          && cq_err usage "$1" 'colloquy at --help' "at accepts at most one room"
+        room="$1"; positional=1 ;;
+    esac
+    shift
+  done
+  (( leave )) && [[ -n "$room" ]] \
+    && cq_err usage "$room" 'colloquy at --leave' "at --leave does not take a room"
+  local h
+  h=$(current_handle)
+  if (( leave )); then
+    cq_py at --sender "$h" --leave --ack
+  elif [[ -n "$room" ]]; then
+    _cq_room_no_linebreak at "$room"
+    room=$(normalize_room "$room")
+    assert_room_safe "$room" \
+      || cq_err usage "$room" "colloquy at '#room'" "unsafe room name (rooms are identifiers)"
+    cq_py at --sender "$h" --room "$room" --ack
+  else
+    cq_py at --sender "$h"
+  fi
+}
+
+cmd_touch() {
+  local id="" who=0
+  while (( $# > 0 )); do
+    case "$1" in
+      --help|-h) _touch_help; return 0 ;;
+      --who) who=1 ;;
+      --) shift; break ;;
+      -*) cq_err usage "$1" 'colloquy touch --help' "unknown touch flag: $1" ;;
+      *) _cq_one_pos touch 'colloquy touch [--who] <id>' "$id" "$1"; id="$1" ;;
+    esac
+    shift
+  done
+  (( $# > 1 )) || [[ $# -eq 1 && -n "$id" ]] \
+    && cq_err usage "${!#}" 'colloquy touch [--who] <id>' "touch takes one argument; got an extra '${!#}'"
+  [[ $# -gt 0 && -z "$id" ]] && id="$1"
+  [[ -z "$id" ]] && cq_err usage '' 'colloquy touch <id>' "usage: colloquy touch [--who] <id>"
+  id="${id#\#}"
+  [[ "$id" =~ ^[0-9]+$ ]] \
+    || cq_err usage "$id" 'colloquy touch 123' "invalid id: must be a number, got '$id'"
+  if http_reads; then
+    cq_err fail 'touch' 'run touch on the daemon host, or re-say the message' \
+      "touch is local-only (no /touch endpoint yet) and this host routes through ${COLLOQUY_HTTP}"
+  fi
+  local py_args=(touch --id "$id")
+  if (( who )); then
+    py_args+=(--who)
+  else
+    local h
+    h=$(current_handle)
+    assert_handle_safe "$h" \
+      || cq_err usage "$h" 'COLLOQUY_HANDLE=<plain-name> colloquy touch <id>' \
+        "handle '$h' has characters outside [A-Za-z0-9._-] — handles are identifiers, not free text."
+    py_args+=(--toucher "$h")
+  fi
+  cq_py "${py_args[@]}"
+}
+
+_prune_help() {
+  cat <<'EOF'
+colloquy prune --before <age|unix-ts> [--room ROOM] [--yes] [--json]
+  — operator-only: remove old notes from a local store
+
+The one verb that deletes notes. It runs only against the store file on
+this host (it refuses whenever COLLOQUY_HTTP is set) and has no HTTP route
+or MCP tool. Without --yes it only reports what would go.
+
+  --before AGE   notes older than AGE: 30d, 12h, 90m, or a unix timestamp
+  --room ROOM    only this room
+  --yes          remove them
+  --json         one {"ok":true,"data":{...}} envelope
+
+Each removal appends a row to the store's prunes table: when, which
+account, the cutoff, the room, the id range and the count, never a body.
+Ids are never reused, so read cursors stay valid. Handles, aliases and
+the trust domain are untouched.
+
+exit codes (shared vocabulary; each verb uses a subset): 0 ok · 1 fail · 2 usage · 3 not-found · 5 conflict
+EOF
+}
+
+cmd_prune() {
+  local before="" room="" yes=0 json=0 ts a
+  for a in "$@"; do [[ "$a" == --json ]] && { json=1; CQ_JSON=1; }; done
+  while (( $# > 0 )); do
+    case "$1" in
+      --help|-h) _prune_help; return 0 ;;
+      --before) [[ $# -ge 2 ]] || cq_err usage --before 'colloquy prune --before 30d' "--before needs a value"; before=$2; shift ;;
+      --room) [[ $# -ge 2 ]] || cq_err usage --room "colloquy prune --before 30d --room '#scratch'" "--room needs a value"; room=$2; shift ;;
+      --yes) yes=1 ;;
+      --json) json=1 ;;
+      *) cq_err usage "$1" 'colloquy prune --help' "unknown prune argument: $1" ;;
+    esac
+    shift
+  done
+  [[ -n "$before" ]] || cq_err usage '' 'colloquy prune --before 30d' "prune needs --before (an age like 30d, or a unix timestamp)"
+  if [[ "$before" =~ ^([0-9]+)([dhm])$ ]]; then
+    local n=${BASH_REMATCH[1]} unit=${BASH_REMATCH[2]} mult=60
+    [[ "$unit" == d ]] && mult=86400
+    [[ "$unit" == h ]] && mult=3600
+    ts=$(( $(date +%s) - 10#$n * mult ))
+  elif [[ "$before" =~ ^[0-9]+$ ]]; then
+    ts=$before
+  else
+    cq_err usage "$before" 'colloquy prune --before 30d' "invalid --before: '$before' (use 30d, 12h, 90m or a unix timestamp)"
+  fi
+  if [[ -n "$room" ]]; then
+    _cq_room_no_linebreak prune "$room"
+    room=$(normalize_room "$room")
+    assert_room_safe "$room" \
+      || cq_err usage "$room" "colloquy prune --before 30d --room '#scratch'" "unsafe room name (rooms are identifiers)"
+  fi
+  if [[ -n "${COLLOQUY_HTTP:-}" ]]; then
+    cq_err fail prune 'run prune on the daemon host with COLLOQUY_HTTP unset' \
+      "prune is operator-only and local: it never runs through a daemon, and this host routes through ${COLLOQUY_HTTP}"
+  fi
+  _cq_resolve_core_lib
+  local args=("$DB" --before "$ts")
+  [[ -n "$room" ]] && args+=(--room "$room")
+  (( yes )) && args+=(--yes)
+  (( json )) && args+=(--json)
+  cq_pylaunch "$CQ_CORE_LIB" -m colloquy.prune "${args[@]}"
+}
+
+cmd_status() {
+  local plain=0 room=""
+  while (( $# > 0 )); do
+    case "$1" in
+      --plain) plain=1 ;;
+      --help|-h) _status_help; return 0 ;;
+      --) shift; break ;;
+      -*) cq_err usage "$1" 'colloquy status --help' "unknown status flag: $1" ;;
+      *) _cq_one_pos status "colloquy status ['#room']" "$room" "$1"; room="$1" ;;
+    esac
+    shift
+  done
+  (( $# > 1 )) || [[ $# -eq 1 && -n "$room" ]] \
+    && cq_err usage "${!#}" "colloquy status ['#room']" "status takes one argument; got an extra '${!#}'"
+  [[ $# -gt 0 && -z "$room" ]] && room="$1"
+  local py_args=(status --room "$room")
+  (( plain )) && py_args+=(--plain)
+  cq_py "${py_args[@]}"
+}
+
+cmd_render() {
+  case "${1:-}" in
+    --help|-h)
+      printf 'colloquy render --sanitize [--max N]\n\nRead at most 1 MiB from stdin; print a terminal-safe preview (default 80 chars).\nNo database or transport access. --max accepts 1..4096.\n'
+      return 0 ;;
+  esac
+  cq_py render "$@"
+}
+
+main() {
+  local cmd="${1:-help}"; shift || true
+  if [[ "$cmd" == --resolve-python && $# == 0 ]]; then
+    _cq_python_require
+    printf '%s\n' "$CQ_PYTHON_PATH"
+    return
+  fi
+  _cq_dep_gate "$cmd" "$@"
+  local _cq_arg
+  for _cq_arg in "$@"; do
+    [[ "$_cq_arg" == "--json" ]] && { CQ_JSON=1; break; }
+  done
+  _cq_fixture_guard  # fail closed on a fixture escape
+  case "$cmd" in
+    render)            cmd_render "$@" ;;
+    init)              cmd_init   "$@" ;;
+    join)              cmd_join   "$@" ;;
+    claim)             cmd_claim  "$@" ;;
+    whoami)            cmd_whoami "$@" ;;
+    resolve)           cmd_resolve "$@" ;;
+    iam)               cmd_iam    "$@" ;;
+    say)               cmd_say    "$@" ;;
+    tail)              cmd_tail   "$@" ;;
+    peek)              cmd_peek   "$@" ;;
+    digest)            cmd_digest "$@" ;;
+    inbox)             cmd_inbox  "$@" ;;
+    coin)              cmd_coin   "$@" ;;
+    chat)              cmd_chat   "$@" ;;
+    panes)             cmd_panes  "$@" ;;
+    status)            cmd_status "$@" ;;
+    log)               cmd_log    "$@" ;;
+    who)               cmd_who    "$@" ;;
+    rooms)             cmd_rooms  "$@" ;;
+    mood)              cmd_mood   "$@" ;;
+    at)                cmd_at     "$@" ;;
+    sky)               cmd_sky    "$@" ;;
+    touch)             cmd_touch  "$@" ;;
+    prune)             cmd_prune  "$@" ;;
+    cooler)            cmd_cooler "$@" ;;
+    serve)             cmd_serve  "$@" ;;
+    mcp)               cmd_mcp    "$@" ;;
+    doctor)            cmd_doctor "$@" ;;
+    version|--version|-V) cmd_version "$@" ;;
+    agents)            cmd_agents "$@" ;;
+    tour)              cmd_tour "$@" ;;
+    help|-h|--help|"") cmd_help "$@"   ;;
+    drift)
+      cq_err usage drift 'colloquy cooler --peek' \
+        "drift was retired: use colloquy cooler --peek, then colloquy cooler --join" ;;
+    wishlist)
+      case "${1:-}" in
+        --peek) cq_err usage wishlist "colloquy peek '#wishlist'" \
+                  "wishlist was retired: use colloquy peek '#wishlist' (its history is still there)" ;;
+        --plus-one) cq_err usage wishlist 'colloquy touch <id>' \
+                  "wishlist --plus-one was retired: use colloquy touch <id>" ;;
+        --anon|--grant|--granted) cq_err usage wishlist 'colloquy help' \
+                  "wishlist $1 was removed, with no replacement" ;;
+        *) cq_err usage wishlist "colloquy say '#wishlist' '<wish>'" \
+                  "wishlist was retired: use colloquy say '#wishlist' '<wish>'" ;;
+      esac ;;
+    *)
+      local _sugg
+      _sugg=$(_did_you_mean "$cmd" "$(printf '%s\n' \
+        say tail peek digest rooms who sky mood doctor version whoami resolve \
+        at coin join claim iam init chat panes status log touch cooler \
+        serve mcp agents tour help)")
+      cq_err usage "$cmd" 'colloquy help' "unknown command: $cmd${_sugg:+ — did you mean '$_sugg'?}" ;;
+  esac
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi

@@ -1,0 +1,118 @@
+name: gates
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gates-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gates:
+    name: gates (${{ matrix.os }}, Python ${{ matrix.python }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python: ['3.11', '3.14']
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      COLLOQUY_HTTP: ""
+      CQ_REQUIRE_LOOPBACK: "1"
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+
+      - name: Dependencies (Ubuntu)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends jq sqlite3 curl shellcheck
+
+      - name: Dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          [ -x /opt/homebrew/bin/bash ] || [ -x /usr/local/bin/bash ] || brew install bash
+          command -v shellcheck >/dev/null || brew install shellcheck
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Toolchain
+        run: |
+          echo "COLLOQUY_PYTHON=$(command -v python3)" >> "$GITHUB_ENV"
+          echo "uid: $(id -u)"
+          echo "bash (PATH): $(bash -c 'echo $BASH_VERSION')"
+          echo "/bin/bash: $(/bin/bash -c 'echo $BASH_VERSION')"
+          echo "python3: $(command -v python3) $(python3 -c 'import platform; print(platform.python_version())')"
+          jq --version
+          sqlite3 --version
+          curl --version | sed -n 1p
+          # lint-shellcheck SKIPs when shellcheck is absent; in CI that SKIP
+          # would hide the gate, so its absence is a failure here.
+          shellcheck --version | sed -n 2p
+
+      - name: regression-digest
+        run: scripts/regression-digest.sh
+
+      - name: regression-hostile
+        run: scripts/regression-hostile.sh
+
+      - name: smoke-bash32
+        run: sh scripts/smoke-bash32.sh
+
+      - name: lint-shellcheck
+        run: scripts/lint-shellcheck.sh
+
+      - name: make surface
+        run: make surface
+
+      - name: lint-doc-status
+        run: scripts/lint-doc-status.sh
+      - name: lint-dead-bash
+        run: scripts/lint-dead-bash.sh
+
+      - name: lint-comments
+        run: make lint-comments
+
+      - name: lint-private self-test
+        run: scripts/lint-private.sh --self-test
+
+      - name: lint-private
+        run: scripts/lint-private.sh --worktree
+
+      - name: lint-packaging
+        run: make lint-packaging
+
+      - name: lint-secrets (gitleaks)
+        if: runner.os == 'Linux'
+        env:
+          GITLEAKS_VERSION: 8.30.1
+          GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+        run: |
+          f="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -fsSL -o "$RUNNER_TEMP/$f" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/$f"
+          echo "${GITLEAKS_SHA256}  $RUNNER_TEMP/$f" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/gitleaks"
+          tar -xzf "$RUNNER_TEMP/$f" -C "$RUNNER_TEMP/gitleaks" gitleaks
+          export PATH="$RUNNER_TEMP/gitleaks:$PATH"
+          make lint-secrets SECRETS_ARGS=--require
+
+      - name: probe-doctor-matrix
+        run: scripts/probe-doctor-matrix.sh
+
+      - name: claude plugin adapter conformance
+        run: make claude-plugin && scripts/probe-plugin-adapter.py
+
+      - name: lens mod gates
+        run: scripts/lint-mod-capabilities.sh && scripts/test-mod.sh

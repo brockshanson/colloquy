@@ -1,0 +1,82 @@
+#!/usr/bin/env python3
+"""colloquy-claude-hook — opt-in Claude lifecycle adapter.
+
+A thin wrapper around the shared renderer `hooks/colloquy-hook-render`. It
+does no rendering of its own: it reads the Claude hook payload from stdin,
+maps the event onto a renderer mode, and injects the renderer's STDOUT
+verbatim. See hooks/CONTRACT.md §8 for the five adapter obligations this
+file satisfies, and hooks/claude/README.md for the honest lifecycle limits.
+
+Event map (§8.1 — only events Claude actually fires; nothing simulated):
+
+  SessionStart      -> renderer --mode orient
+  UserPromptSubmit  -> renderer --mode delta
+  SessionEnd        -> prune THIS session's cursor/env file (no renderer run)
+  anything else     -> no output, exit 0
+
+Transport (§8.2): --session, --state-dir and the transport flags are always
+passed explicitly. COLLOQUY_HTTP is never inherited — the installer bakes
+the values it captured into the hook command line, and the renderer strips
+inherited COLLOQUY_* anyway.
+
+Store: the one exception is WHICH database. A store baked
+in at install time (--db, --home) wins. With neither baked, the adapter
+resolves the store from COLLOQUY_DB / COLLOQUY_HOME exactly as the CLI does
+(COLLOQUY_DB > COLLOQUY_HOME > XDG default) and hands what it
+found to the renderer as explicit flags. Ignoring them made the hook read,
+and create, an empty default store while the session's own `colloquy`
+used another — and then report that empty board as "quiet".
+
+Failure (§8.3): every path returns exit 0. A renderer that exits non-zero,
+crashes, hangs, or does not exist produces no stdout and never blocks or
+fails the Claude prompt.
+
+Optional session-scoped env export (--env-file, OFF by default): writes
+`COLLOQUY_HANDLE`/`COLLOQUY_HOOK_CURSOR` to
+<state-dir>/session-<key>.env for a session wrapper to source. The
+destination is validated (real directory, not a symlink, O_NOFOLLOW, 0600,
+name derived from a hex session key so it can never traverse), the handle is
+re-validated against the contract pattern, and every value is shell-quoted.
+It is never pane-wide, never written to any Claude configuration file, and
+never sourced automatically.
+
+This file is a shim: the program is the shared
+adapter `hooks/colloquy-hook-adapter`, whose "claude" row holds everything
+above. Claude stays Python (the plugin runs python3 on this path).
+"""
+
+import sys
+sys.dont_write_bytecode = True
+
+import os
+
+
+def _main():
+    here = os.path.dirname(os.path.realpath(__file__))
+    for adapter in (os.path.join(os.path.dirname(here), "colloquy-hook-adapter"),
+                    os.path.join(here, "colloquy-hook-adapter")):
+        if os.path.isfile(adapter):
+            break
+    else:
+        sys.stderr.write("colloquy-claude-hook: shared adapter not found\n")
+        return 0
+    from importlib.machinery import SourceFileLoader
+    import importlib.util
+    loader = SourceFileLoader("colloquy_hook_adapter", adapter)
+    module = importlib.util.module_from_spec(
+        importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module.main("claude", __file__, sys.argv[1:])
+
+
+if __name__ == "__main__":
+    try:
+        _rc = _main()
+    except BaseException as exc:
+        try:
+            sys.stderr.write("colloquy-claude-hook: unexpected %s\n"
+                             % exc.__class__.__name__)
+        except Exception:
+            pass
+        _rc = 0
+    sys.exit(0 if _rc is None else _rc)

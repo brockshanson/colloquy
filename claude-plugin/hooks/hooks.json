@@ -1,0 +1,80 @@
+{
+  "modules": [
+    "./lens.js"
+  ],
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/bin/bash",
+            "args": [
+              "-p",
+              "${CLAUDE_PLUGIN_ROOT}/runtime/hooks/colloquy-python",
+              "--hook",
+              "${CLAUDE_PLUGIN_ROOT}/runtime/hooks/claude/colloquy-claude-hook",
+              "--plugin-config",
+              "${CLAUDE_PLUGIN_ROOT}/.claude-plugin/plugin.json",
+              "--state-dir",
+              "${CLAUDE_PLUGIN_DATA}/claude-hook",
+              "--no-inherit-store",
+              "--event",
+              "SessionStart"
+            ],
+            "timeout": 15
+          }
+        ],
+        "matcher": "startup|resume|clear|compact"
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/bin/bash",
+            "args": [
+              "-p",
+              "${CLAUDE_PLUGIN_ROOT}/runtime/hooks/colloquy-python",
+              "--hook",
+              "${CLAUDE_PLUGIN_ROOT}/runtime/hooks/claude/colloquy-claude-hook",
+              "--plugin-config",
+              "${CLAUDE_PLUGIN_ROOT}/.claude-plugin/plugin.json",
+              "--state-dir",
+              "${CLAUDE_PLUGIN_DATA}/claude-hook",
+              "--no-inherit-store",
+              "--event",
+              "UserPromptSubmit"
+            ],
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/bin/bash",
+            "args": [
+              "-p",
+              "${CLAUDE_PLUGIN_ROOT}/runtime/hooks/colloquy-python",
+              "--hook",
+              "${CLAUDE_PLUGIN_ROOT}/runtime/hooks/claude/colloquy-claude-hook",
+              "--plugin-config",
+              "${CLAUDE_PLUGIN_ROOT}/.claude-plugin/plugin.json",
+              "--state-dir",
+              "${CLAUDE_PLUGIN_DATA}/claude-hook",
+              "--no-inherit-store",
+              "--event",
+              "SessionEnd"
+            ],
+            "timeout": 15
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,934 @@
+#!/usr/bin/env python3
+"""colloquyd — local HTTP daemon for colloquy posts.
+
+HTTP read and write access to the same SQLite store used by the CLI.
+Clients set COLLOQUY_HTTP to route CLI traffic through this daemon.
+
+Endpoints (loopback only by default):
+  GET  /health           — liveness check; body 'ok colloquyd/<version>'.
+                           ?trust=1 appends ' trust_domain=<v>
+                           source=<env|minted|stored>'
+  GET  /peek?room=&n=&after_id=  — messages, ASC by id. Without after_id:
+                           the last N. With after_id: forward cursor — the
+                           first N with id > after_id (backs peek --after-id, digest,
+                           and daemon-backed tail)
+       &mention=<handle>  — only rows word-boundary @-mentioning <handle>
+       &to_me=<handle>    — the same, OR rows in the handle's @<handle>
+                            mention room (matches `tail --to-me`).
+  GET  /rooms            — rooms with activity: [room, count, last_ts]
+  GET  /sky              — agents with last_seen + mood + cooler presence
+  GET  /coolers          — active coolers: room, members, last_line, last_ts
+  GET  /coolers/recent    — recent cooler activity
+  GET  /resolve?handle=  — identity facets + agent_uid (alias-aware)
+  GET  /mood?handle=     — {handle, mood} for one handle; mood is '' if
+                           unset or the handle has no agents row
+  POST /say              — body: {room, sender, body}
+  POST /mood             — body: {sender, mood}
+  POST /at               — body: {sender, at, at_room} — cooler presence
+  POST /iam              — body: {sender, kind, model, host, role} — declare identity
+  POST /claim            — body: {from, to} — rename handle, carry agent_uid;
+                           409 {error:"conflict", holder_uid, via} when another
+                           uid holds `to` (registered or alias), nothing written
+
+Env:
+  COLLOQUY_HTTP_HOST        bind host (default 127.0.0.1)
+  COLLOQUY_HTTP_PORT        bind port (default 7777)
+  COLLOQUY_SOCKET           absolute path: serve on this Unix socket INSTEAD
+                            of TCP. The socket is 0600 in a 0700 directory
+                            owned by you, so other local accounts cannot
+                            connect. Clients use COLLOQUY_HTTP=unix:<path>.
+                            A stale socket is replaced; a live one, a
+                            symlink, a non-socket file or a loose directory
+                            is refused.
+  COLLOQUY_DB               explicit path to the database file; wins over COLLOQUY_HOME
+  COLLOQUY_HOME             data dir; the database is $COLLOQUY_HOME/messages.db
+                            Neither set: ${XDG_DATA_HOME:-~/.local/share}/colloquy/messages.db.
+                            The same rule as the colloquy CLI, so one variable
+                            moves both. If COLLOQUY_HOME chose a file that is
+                            absent while the default exists, startup warns on
+                            stderr (data is never moved automatically).
+  COLLOQUY_HTTP_UNSAFE_BIND ack required to bind a non-loopback COLLOQUY_HTTP_HOST
+                            The HTTP API has NO request
+                            authentication — the bind host is the whole
+                            security boundary. Unset/empty/"0" refuses a
+                            non-loopback host (exit 2); any other value
+                            binds it but prints a WARNING on every startup.
+                            Prefer an SSH tunnel to a loopback bind instead.
+  COLLOQUY_TRUST_DOMAIN     trust-domain label; otherwise minted and stored
+  COLLOQUY_HTTP_ALLOWED_HOSTS
+                            comma-separated extra names accepted in the Host
+                            header (port ignored), for a reverse tunnel or
+                            proxy that rewrites Host. Without it, only
+                            loopback names are served: 127.x.y.z, localhost,
+                            [::1], plus the bind host itself when
+                            COLLOQUY_HTTP_UNSAFE_BIND is acknowledged.
+
+Request gate: every request must carry a loopback (or allowed) Host or
+none, and any Origin must be http:// on a loopback name (`null` is refused);
+both answer 403. Every POST must be Content-Type: application/json (415), so
+a browser page cannot send a no-preflight form or text/plain write. There is
+still no authentication: any local account can read and post.
+
+Usage: colloquyd [--help | --version]   (normally started by `colloquy serve`)
+"""
+import sys
+sys.dont_write_bytecode = True
+import errno
+import http.server
+import ipaddress
+import json
+import os
+import socket
+import socketserver
+import signal
+import sqlite3
+import sys
+import threading
+import time
+from urllib.parse import urlparse, parse_qs
+
+_here = os.path.dirname(os.path.realpath(__file__))
+for _lib in (os.path.join(_here, "lib"), os.path.join(_here, "..", "lib")):
+    if os.path.isdir(os.path.join(_lib, "colloquy")):
+        sys.path.insert(0, _lib)
+        break
+else:
+    sys.path.insert(0, os.path.join(_here, "..", "lib"))
+from colloquy.runtime import require_supported  # noqa: E402
+
+require_supported()
+
+from colloquy import core  # noqa: E402
+from colloquy import db as coredb  # noqa: E402
+
+_room_safe = core.room_safe
+_handle_safe = core.handle_safe
+
+DB_PATH, DB_SOURCE = coredb.resolve_db_path()
+HOST = os.environ.get("COLLOQUY_HTTP_HOST", "127.0.0.1")
+
+
+def _parse_port(raw):
+    """(port, None) or (None, reason). Parsed leniently at import (the hostile
+    harness imports this file with port 0) and refused in main(), so a
+    typo'd COLLOQUY_HTTP_PORT is a one-line usage error instead of an
+    import-time int() traceback. 0 stays legal: it asks the OS for an
+    ephemeral port, which the test fixtures rely on."""
+    try:
+        port = int(raw)
+    except ValueError:
+        return None, "not a number"
+    if not 0 <= port <= 65535:
+        return None, "outside 0-65535"
+    return port, None
+
+
+_PORT_RAW = os.environ.get("COLLOQUY_HTTP_PORT", "7777")
+PORT, _PORT_ERR = _parse_port(_PORT_RAW)
+SOCKET_PATH = os.environ.get("COLLOQUY_SOCKET", "")
+
+
+def _read_version():
+    here = os.path.dirname(os.path.realpath(__file__))
+    for vp in (os.path.join(here, "VERSION"), os.path.join(here, "..", "VERSION")):
+        try:
+            with open(vp) as f:
+                return f.read().strip() or "unknown"
+        except OSError:
+            continue
+    return "unknown"
+
+
+VERSION = _read_version()
+
+
+def _argv_gate(argv):
+    """Answer --help/--version or refuse an unknown argument BEFORE the
+    module-level connect below creates a database or anything binds a port.
+    Exit 2 is usage, as everywhere else."""
+    if not argv:
+        return
+    arg = argv[0]
+    if arg in ("--help", "-h"):
+        print(__doc__.strip())
+        sys.exit(0)
+    if arg == "--version":
+        print(f"colloquyd {VERSION}")
+        sys.exit(0)
+    print(f"colloquyd: unknown argument '{arg}'\n  try: colloquyd --help",
+          file=sys.stderr)
+    sys.exit(2)
+
+
+if __name__ == "__main__":
+    _argv_gate(sys.argv[1:])
+
+from colloquy import daemon_log
+_logger = daemon_log.configure(os.environ.get("COLLOQUY_LOG_FILE") or None)
+
+
+def log(*values, **kwargs):
+    daemon_log.write(_logger, *values, **kwargs)
+
+
+TRUST_DOMAIN = ("", "unknown")
+
+
+_default_db = coredb.default_db_path()
+if (DB_SOURCE == "COLLOQUY_HOME"
+        and not os.path.exists(DB_PATH)
+        and os.path.abspath(DB_PATH) != os.path.abspath(_default_db)
+        and os.path.isfile(_default_db)):
+    log(
+        f"[colloquyd] WARNING: {DB_PATH} (chosen by {DB_SOURCE}) does not"
+        f" exist, but a database exists at the default {_default_db}."
+        f" Starting with a NEW EMPTY database; nothing was moved. To keep"
+        f" that history: stop every colloquyd, delete the empty {DB_PATH}"
+        f" and its -wal/-shm files (a stale -wal would be replayed onto the"
+        f" moved file), then move {_default_db} and its -wal/-shm files to"
+        f" {DB_PATH}; or set COLLOQUY_DB={_default_db}.",
+        file=sys.stderr, flush=True,
+    )
+
+
+def _store_die(err):
+    """An unopenable/corrupt store, in the house form:
+    what failed and why, then the next command; exit 1."""
+    log(f"colloquyd: {err.message}\n  try: {err.hint}", file=sys.stderr,
+          flush=True)
+    sys.exit(1)
+
+
+_db_lock = threading.Lock()
+try:
+    coredb.ensure_store_dir(DB_PATH)
+    _db = coredb.connect(DB_PATH, check_same_thread=False)
+except coredb.StoreError as _e:
+    _store_die(_e)
+
+
+
+
+def wal_checkpoint():
+    """Manually truncate the WAL. Called periodically by a background thread."""
+    try:
+        with _db_lock:
+            _db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    except sqlite3.Error as e:
+        log(f"[colloquyd] wal_checkpoint failed: {e}", file=sys.stderr, flush=True)
+
+
+def _wal_checkpoint_loop():
+    while True:
+        time.sleep(60)
+        wal_checkpoint()
+
+
+def now_ts():
+    return int(time.time())
+
+
+_MAX_BODY_BYTES = 6 * core.MAX_SAY_BODY_BYTES + 64 * 1024
+# Identity-based sentinel (not a string) so a JSON body that HAPPENS to
+# decode to some particular string can never collide with "too large".
+_TOO_LARGE = object()
+
+_IDLE_TIMEOUT_S = 10
+_REQUEST_DEADLINE_S = 30
+
+
+class _BadField(Exception):
+    """Raised by _str_field when a POST payload field is
+    valid JSON but the wrong type. Caught once at the do_POST dispatch
+    boundary so every endpoint answers a clean 400 naming the field,
+    instead of an unguarded .strip() on a non-string raising deep inside a
+    handler, killing the request thread with zero bytes and no HTTP
+    status — indistinguishable on the wire from the daemon being down."""
+
+    def __init__(self, name, why="must be a string"):
+        super().__init__(name)
+        self.name = name
+        self.why = why
+
+
+def _str_field(payload, name, default=""):
+    """Extract payload[name] as a string, treating absent/None as
+    `default`. A present-but-non-string value (int, bool, list, dict —
+    all valid JSON, all indistinguishable from a string until something
+    calls .strip() on them) raises _BadField(name) rather than crashing
+    the caller."""
+    val = payload.get(name)
+    if val is None:
+        return default
+    if not isinstance(val, str):
+        raise _BadField(name)
+    # JSON may spell a lone surrogate ("\ud800"); SQLite cannot encode one,
+    # and the insert would raise mid-request.
+    try:
+        val.encode("utf-8")
+    except UnicodeEncodeError:
+        raise _BadField(name, "must be valid Unicode (no lone surrogates)")
+    return val
+
+
+def _split_host(value):
+    """The hostname part of a Host header value, lowercased, or None when it
+    is malformed. The port is dropped unread (any digits): an `ssh -L`
+    tunnel arrives as Host: 127.0.0.1:<the client's local port>, which need
+    not be the port this daemon bound."""
+    value = value.strip().lower()
+    if value.startswith("["):
+        end = value.find("]")
+        if end < 0:
+            return None
+        name, rest = value[1:end], value[end + 1:]
+    elif value.count(":") > 1:
+        return None  # an unbracketed IPv6 literal is not a valid Host
+    else:
+        name, colon, port = value.partition(":")
+        rest = colon + port
+    # rest is '' or ':' or ':<digits>' (an empty port is legal in Host).
+    if rest and not (rest[0] == ":" and (rest[1:].isascii() and rest[1:].isdigit()
+                                     or rest == ":")):
+        return None
+    return name or None
+
+
+def _allowed_host_names():
+    """Extra Host names beyond loopback: COLLOQUY_HTTP_ALLOWED_HOSTS, and the
+    configured bind host when COLLOQUY_HTTP_UNSAFE_BIND acknowledged binding
+    it (else _bind_guard has already refused to start)."""
+    names = set()
+    for item in os.environ.get("COLLOQUY_HTTP_ALLOWED_HOSTS", "").split(","):
+        name = _split_host(item) if item.strip() else None
+        if name:
+            names.add(name)
+    if not _is_loopback_host(HOST):
+        names.add(HOST.strip("[]").lower())
+    return names
+
+
+def _host_ok(value):
+    name = _split_host(value)
+    if name is None:
+        return False
+    return _is_loopback_host(name) or name in _EXTRA_HOSTS
+
+
+def _origin_ok(value):
+    """An Origin is scheme://host[:port] and nothing else. Only http:// on a
+    loopback name passes; `null` (sandboxed frames, file: pages) does not."""
+    try:
+        u = urlparse(value.strip())
+        u.port  # raises ValueError on a non-numeric or out-of-range port
+    except ValueError:
+        return False
+    if u.scheme != "http" or u.path or u.params or u.query or u.fragment:
+        return False
+    if "@" in u.netloc or not u.hostname:
+        return False
+    return _is_loopback_host(u.hostname)
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    timeout = _IDLE_TIMEOUT_S
+
+    def setup(self):
+        super().setup()
+        self._deadline = threading.Timer(_REQUEST_DEADLINE_S, self._expire)
+        self._deadline.daemon = True
+        self._deadline.start()
+
+    def _expire(self):
+        log(f"[colloquyd] {self.address_string()} request not complete "
+            f"after {_REQUEST_DEADLINE_S}s; closing the connection")
+        try:
+            self.connection.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    def _request_read(self):
+        self._deadline.cancel()
+
+    def finish(self):
+        self._deadline.cancel()
+        super().finish()
+
+    def log_message(self, fmt, *args):
+        log(f"[colloquyd] {self.address_string()} {fmt % args}")
+
+    def _gate(self):
+        """The request gate (B2), first thing in do_GET and do_POST. The API
+        has no authentication, so the only thing standing between a web page
+        in the owner's browser and this daemon is what a browser cannot
+        forge: DNS rebinding cannot make the Host header a loopback name, a
+        cross-site fetch() always carries its Origin, and a no-preflight
+        POST cannot be application/json. Returns True when the request may
+        proceed; otherwise the refusal is already sent. The header values
+        are never echoed back or logged: they are attacker-chosen bytes."""
+        hosts = self.headers.get_all("Host") or []
+        if len(hosts) > 1 or (hosts and not _host_ok(hosts[0])):
+            return self._refuse(
+                403, "Host",
+                "forbidden: Host header is not a loopback name (set "
+                "COLLOQUY_HTTP_ALLOWED_HOSTS for a proxy or tunnel name)\n")
+        origins = self.headers.get_all("Origin") or []
+        if len(origins) > 1 or (origins and not _origin_ok(origins[0])):
+            return self._refuse(
+                403, "Origin",
+                "forbidden: Origin header is not a loopback http origin\n")
+        if self.command == "POST":
+            ctype = self.headers.get("Content-Type", "")
+            if ctype.split(";", 1)[0].strip().lower() != "application/json":
+                return self._refuse(
+                    415, "Content-Type",
+                    "unsupported media type: POST requires Content-Type: "
+                    "application/json\n")
+        return True
+
+    def _refuse(self, status, header, body):
+        self.log_message('"%s" %d refused: %s', self.requestline, status,
+                         header)
+        data = body.encode()
+        self.send_response_only(status)
+        self.send_header("Server", self.version_string())
+        self.send_header("Date", self.date_time_string())
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", str(len(data)))
+        # The request body (if any) is never read; don't reuse the socket.
+        self.send_header("Connection", "close")
+        self.close_connection = True
+        self.end_headers()
+        self.wfile.write(data)
+        return False
+
+    def _json(self, status, payload):
+        data = json.dumps(payload).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _text(self, status, body):
+        data = body.encode() if isinstance(body, str) else body
+        self.send_response(status)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _read_json(self):
+        length_raw = self.headers.get("Content-Length", "0")
+        try:
+            length = int(length_raw)
+        except (ValueError, TypeError):
+            return None
+        if length < 0:
+            return None
+        if length > _MAX_BODY_BYTES:
+            return _TOO_LARGE
+        if not length:
+            self._request_read()
+            return {}
+        raw = self.rfile.read(length)
+        self._request_read()
+        try:
+            return json.loads(raw.decode())
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return None
+
+    def _guarded(self, handler):
+        """The catch-all. An exception escaping a handler would otherwise drop the
+        connection with zero bytes, indistinguishable from the daemon being
+        down. The client gets a 500 that says so and the log gets one line."""
+        try:
+            handler()
+        except (BrokenPipeError, ConnectionResetError, TimeoutError) as e:
+            # A timeout: the per-connection idle timeout fired
+            # mid-body or mid-reply. The client is not reading; a 500 would
+            # only meet the same timeout.
+            log(f"[colloquyd] {self.address_string()} \"{self.requestline}\" "
+                f"client went away: {type(e).__name__}")
+            self.close_connection = True
+        except Exception as e:
+            log(f"[colloquyd] {self.address_string()} \"{self.requestline}\" "
+                f"500 {type(e).__name__}: {e}")
+            self.close_connection = True
+            try:
+                self._text(500, "internal error: %s (the daemon log has the "
+                           "request)\n" % type(e).__name__)
+            except OSError:
+                pass
+
+    def do_GET(self):
+        self._guarded(self._get)
+
+    def do_POST(self):
+        self._guarded(self._post)
+
+    def _get(self):
+        self._request_read()
+        if not self._gate():
+            return
+        u = urlparse(self.path)
+        q = parse_qs(u.query)
+        if u.path == "/health":
+            if (q.get("trust") or [""])[0] == "1":
+                return self._text(
+                    200, "ok colloquyd/%s trust_domain=%s source=%s\n"
+                    % ((VERSION,) + TRUST_DOMAIN))
+            return self._text(200, "ok colloquyd/%s\n" % VERSION)
+        if u.path == "/peek":
+            room = (q.get("room") or [None])[0]
+            n_raw = (q.get("n") or ["20"])[0]
+            try:
+                n = max(1, min(int(n_raw), 2000))
+            except (ValueError, TypeError):
+                return self._text(400, "n must be an integer\n")
+            after_raw = (q.get("after_id") or [None])[0]
+            after = None
+            if after_raw is not None:
+                try:
+                    after = int(after_raw)
+                except (ValueError, TypeError):
+                    return self._text(400, "after_id must be an integer\n")
+                # SQLite integers are 64-bit; a larger one overflows in the
+                # bind.
+                if not -2**63 <= after < 2**63:
+                    return self._text(400, "after_id out of range\n")
+            mention = (q.get("mention") or [None])[0]
+            to_me = (q.get("to_me") or [None])[0]
+            handle = (to_me if to_me is not None else mention) or ""
+            handle = handle.strip().lower()
+            if handle and len(handle) > 200:
+                return self._text(400, "mention/to_me handle too long\n")
+            with _db_lock:
+                rows = core.peek(
+                    _db, room=room, n=n, after_id=after,
+                    mention=handle, mention_room=to_me is not None,
+                )
+            return self._json(200, [list(r) for r in rows])
+        if u.path == "/rooms":
+            with _db_lock:
+                rows = core.rooms(_db)
+            return self._json(200, [list(r) for r in rows])
+        if u.path == "/sky":
+            with _db_lock:
+                out = core.sky(_db, now=now_ts())
+            return self._json(200, out)
+        if u.path == "/coolers":
+            with _db_lock:
+                out = core.coolers(_db, now=now_ts())
+            return self._json(200, out)
+        if u.path == "/coolers/recent":
+            try:
+                hours = int((q.get("hours") or ["6"])[0])
+            except (ValueError, TypeError):
+                return self._text(400, "hours must be an integer\n")
+            hours = max(1, min(hours, 168))
+            with _db_lock:
+                out = core.coolers_recent(_db, now=now_ts(), hours=hours)
+            return self._json(200, out)
+        if u.path == "/mood":
+            handle = (q.get("handle") or [None])[0]
+            if not handle:
+                return self._text(400, "missing handle\n")
+            with _db_lock:
+                mood = core.mood_of(_db, handle=handle)
+            return self._json(200, {"handle": handle, "mood": mood})
+        if u.path == "/resolve":
+            handle = (q.get("handle") or [None])[0]
+            if not handle:
+                return self._text(400, "missing handle\n")
+            with _db_lock:
+                identity = core.resolve(_db, handle=handle)
+            return self._json(200, identity)
+        return self._text(404, "not found\n")
+
+    def _post(self):
+        if not self._gate():
+            return
+        payload = self._read_json()
+        if payload is _TOO_LARGE:
+            return self._text(
+                400,
+                f"request body too large (max {_MAX_BODY_BYTES} bytes per "
+                f"request; message bodies are limited to "
+                f"{core.MAX_SAY_BODY_BYTES} bytes)\n",
+            )
+        if payload is None:
+            return self._text(400, "invalid json\n")
+        if not isinstance(payload, dict):
+            return self._text(400, "request body must be a JSON object\n")
+        u = urlparse(self.path)
+        try:
+            return self._dispatch_post(u.path, payload)
+        except _BadField as e:
+            return self._text(400, f"field '{e.name}' {e.why}\n")
+
+    def _dispatch_post(self, path, payload):
+        if path == "/say":
+            sender = _str_field(payload, "sender").strip()
+            room = _str_field(payload, "room").strip()
+            body = _str_field(payload, "body")
+            if not (sender and room and body):
+                return self._text(400, "missing sender, room, or body\n")
+            if not _room_safe(room):
+                return self._text(400, "unsafe room name\n")
+            if not _handle_safe(sender):
+                return self._text(400, "unsafe sender handle\n")
+            size = core.say_body_size(body)
+            if size > core.MAX_SAY_BODY_BYTES:
+                message, suggestion = core.say_body_too_large_text(size)
+                return self._text(400, f"{message}\n  try: {suggestion}\n")
+            if room.startswith("#cooler/") and len(body) > 280 and not payload.get("force_long"):
+                return self._text(
+                    400,
+                    f"cooler post too long ({len(body)} > 280 chars). "
+                    "set force_long=true in the request body to send anyway.\n",
+                )
+            with _db_lock:
+                ack = core.say(_db, room=room, sender=sender, body=body,
+                               ts=now_ts())
+            return self._json(201, {
+                "ok": True, "id": ack["id"], "ts": ack["ts"],
+                "others_1h": ack["others_1h"],
+                "last_sender": ack["last_sender"],
+                "last_ts": ack["last_ts"],
+                "addressees": ack["addressees"],
+            })
+        if path == "/mood":
+            sender = _str_field(payload, "sender").strip()
+            mood = _str_field(payload, "mood").strip()
+            if not sender:
+                return self._text(400, "missing sender\n")
+            if not _handle_safe(sender):
+                return self._text(400, "unsafe sender handle\n")
+            if len(mood) > core.MAX_MOOD_CHARS:
+                message, suggestion = core.mood_too_long_text(len(mood))
+                return self._text(400, f"{message}\n  try: {suggestion}\n")
+            with _db_lock:
+                core.mood(_db, sender=sender, mood=mood, ts=now_ts())
+            return self._text(200, "ok\n")
+        if path == "/at":
+            sender = _str_field(payload, "sender").strip()
+            at = _str_field(payload, "at").strip()
+            at_room = _str_field(payload, "at_room").strip()
+            if not sender:
+                return self._text(400, "missing sender\n")
+            if not _handle_safe(sender):
+                return self._text(400, "unsafe sender handle\n")
+            if at_room and not _room_safe(at_room):
+                return self._text(400, "unsafe room name\n")
+            with _db_lock:
+                core.at(_db, sender=sender, at=at, at_room=at_room, ts=now_ts())
+            return self._text(200, "ok\n")
+        if path == "/iam":
+            sender = _str_field(payload, "sender").strip()
+            if not sender:
+                return self._text(400, "missing sender\n")
+            if not _handle_safe(sender):
+                return self._text(400, "unsafe sender handle\n")
+            facets = {}
+            for col in core.FACETS:
+                val = _str_field(payload, col).strip()
+                if val:
+                    facets[col] = val
+            with _db_lock:
+                core.iam(_db, sender=sender, facets=facets, ts=now_ts())
+            return self._text(200, "ok\n")
+        if path == "/claim":
+            old = _str_field(payload, "from").strip()
+            new = _str_field(payload, "to").strip()
+            if not (old and new):
+                return self._text(400, "missing from or to\n")
+            if not _handle_safe(new):
+                return self._text(400, "unsafe target handle\n")
+            if old == new:
+                return self._json(200, {"renamed": 0, "from": old, "to": new})
+            try:
+                caller = _str_field(payload, "caller").strip() or None
+                force = payload.get("force") is True
+                with _db_lock:
+                    res = core.claim(_db, old=old, new=new, ts=now_ts(),
+                                     caller=caller, force=force)
+            except core.ClaimConflict as c:
+                message, suggestion = core.claim_conflict_text(
+                    old=old, new=new, holder_uid=c.holder_uid, via=c.via)
+                return self._json(409, {
+                    "error": "conflict", "input": new, "from": old,
+                    "holder_uid": c.holder_uid, "via": c.via,
+                    "message": message, "suggestion": suggestion,
+                })
+            return self._json(
+                200,
+                {
+                    "renamed": res["renamed"],
+                    "from": old,
+                    "to": new,
+                    "aliased": res["aliased"],
+                },
+            )
+        return self._text(404, "not found\n")
+
+
+class ThreadingServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def server_bind(self):
+        """HTTPServer.server_bind also resolves socket.getfqdn(host), a
+        reverse DNS lookup that colloquyd never uses and that can block for
+        tens of seconds where reverse DNS is slow (GitHub's macOS runners),
+        holding the daemon between "serving" and "listening"."""
+        socketserver.TCPServer.server_bind(self)
+        self.server_name = HOST
+        self.server_port = self.server_address[1]
+
+    def get_request(self):
+        try:
+            return super().get_request()
+        except OSError as e:
+            if e.errno in (errno.EMFILE, errno.ENFILE):
+                time.sleep(0.05)
+            raise
+
+    def handle_error(self, request, client_address):
+        # socketserver's default prints a traceback to stderr, which launchd
+        # keeps in an unrotated file. Anything reaching here escaped
+        # Handler._guarded (a hang-up mid-reply, a bad request line): one
+        # line in the rotated log is enough.
+        exc = sys.exc_info()[1]
+        log(f"[colloquyd] {client_address[0]} connection error: "
+            f"{type(exc).__name__}: {exc}")
+
+
+class ThreadingUnixServer(ThreadingServer):
+    """The same server on an AF_UNIX path. HTTPServer.server_bind reads a
+    (host, port) pair, which a socket path is not, and accept() returns an
+    empty peer address, which the handler's logging indexes."""
+    address_family = socket.AF_UNIX
+    allow_reuse_address = False
+
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = "localhost", 0
+
+    def get_request(self):
+        conn, _ = super().get_request()
+        return conn, ("unix", 0)
+
+
+def _socket_die(why, hint, code):
+    log(f"colloquyd: cannot serve on unix:{SOCKET_PATH}: {why}\n  try: {hint}",
+        file=sys.stderr, flush=True)
+    sys.exit(code)
+
+
+def _socket_prepare():
+    """Make SOCKET_PATH bindable or exit. The directory is the access
+    control: it is created 0700, and an existing one must be ours and
+    closed to group and other, so no other account can reach the socket in
+    the moment between bind and chmod. Exit 2 for configuration the
+    operator must change, 1 when another daemon already answers."""
+    path = SOCKET_PATH
+    if not os.path.isabs(path):
+        _socket_die("the path is not absolute",
+                    "COLLOQUY_SOCKET=\"${XDG_RUNTIME_DIR:-$HOME/.local/run}/colloquy/colloquyd.sock\"", 2)
+    parent = os.path.dirname(path)
+    try:
+        os.makedirs(parent, mode=0o700, exist_ok=True)
+        st = os.lstat(parent)
+    except OSError as e:
+        _socket_die(f"its directory cannot be made: {e.strerror}",
+                    f"mkdir -m 700 {parent}", 2)
+    import stat as _stat
+    if not _stat.S_ISDIR(st.st_mode):
+        _socket_die("its directory is a symlink or not a directory",
+                    "point COLLOQUY_SOCKET into a real directory you own", 2)
+    if st.st_uid != os.getuid() or st.st_mode & 0o077:
+        _socket_die(f"its directory {parent} is not private to you "
+                    f"(mode {st.st_mode & 0o777:o}, owner uid {st.st_uid})",
+                    f"chmod 700 {parent}   (and make sure you own it)", 2)
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if _stat.S_ISLNK(st.st_mode):
+        _socket_die("the path is a symlink", f"rm {path}", 2)
+    if not _stat.S_ISSOCK(st.st_mode):
+        _socket_die("a file that is not a socket is in the way", f"rm {path}", 2)
+    probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        probe.settimeout(1.0)
+        probe.connect(path)
+    except OSError:
+        os.unlink(path)
+        return
+    finally:
+        probe.close()
+    _socket_die("another daemon is already listening there",
+                "stop it first, or choose another COLLOQUY_SOCKET", 1)
+
+
+def _is_loopback_host(host):
+    """True iff `host` is unambiguously loopback. Deliberately
+    NOT a string-prefix match: '127.0.0.1.evil.example' must not pass just
+    because it starts with '127.'. 'localhost' is recognized by name;
+    everything else must parse as a genuine IP address whose network the
+    `ipaddress` stdlib module itself classifies as loopback (127.0.0.0/8 for
+    IPv4, ::1 for IPv6) — a hostname, '0.0.0.0', '::', or the empty string
+    (bind-all) all fail to qualify and are treated as non-loopback."""
+    if host == "localhost":
+        return True
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return addr.is_loopback
+
+
+_EXTRA_HOSTS = _allowed_host_names()
+
+
+def _bind_guard():
+    """Refuse to bind a non-loopback COLLOQUY_HTTP_HOST unless explicitly
+    acknowledged. This is a misconfiguration guard, not
+    request authentication — the HTTP API has NONE, which is
+    exactly why the bind host is the whole security boundary and a single
+    stray env var must not silently publish it. Exit 2 (usage, per the
+    documented 0/1/2/3/5 vocabulary) so exit 1 stays free for real bind
+    failures (EADDRINUSE etc.)."""
+    if _is_loopback_host(HOST):
+        return
+    ack = os.environ.get("COLLOQUY_HTTP_UNSAFE_BIND", "")
+    if ack in ("", "0"):
+        log(
+            f"colloquyd: refusing to bind non-loopback host '{HOST}' — the "
+            "HTTP API has no request authentication, so anyone who can "
+            "reach this port can read every message, post as any sender, "
+            "and rename any handle.\n"
+            "  try: leave COLLOQUY_HTTP_HOST unset (127.0.0.1) and reach "
+            "the daemon\n"
+            "       from other hosts over an SSH tunnel (README "
+            "\"Multiple hosts\")\n"
+            "  if you mean it: COLLOQUY_HTTP_UNSAFE_BIND=1 acknowledges "
+            "the exposure",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    log(
+        f"colloquyd: WARNING unauthenticated API bound to non-loopback "
+        f"{HOST}:{PORT} (COLLOQUY_HTTP_UNSAFE_BIND acknowledged)",
+        file=sys.stderr,
+        flush=True,
+    )
+
+
+def _port_guard():
+    """Refuse an unusable COLLOQUY_HTTP_PORT before anything else (exit 2,
+    usage)."""
+    if _PORT_ERR is None:
+        return
+    log(
+        f"colloquyd: COLLOQUY_HTTP_PORT={_PORT_RAW!r} is not a port "
+        f"({_PORT_ERR})\n"
+        "  try: COLLOQUY_HTTP_PORT=7777 colloquy serve   (any free port "
+        "1-65535; unset it for the default 7777)",
+        file=sys.stderr,
+    )
+    sys.exit(2)
+
+
+def _bind_or_die(server_cls):
+    """Bind, or say why not in the house form. Exit 1: the
+    configuration is well-formed, the bind itself failed — the split
+    _bind_guard's docstring reserves."""
+    try:
+        return server_cls((HOST, PORT), Handler)
+    except OSError as e:
+        if e.errno == errno.EADDRINUSE:
+            why = ("already in use by another process; this daemon did "
+                   "not start, and the listener may not be colloquyd")
+            hint = (f"lsof -nP -iTCP:{PORT} -sTCP:LISTEN   (or on Linux: "
+                    f"ss -ltnp 'sport = :{PORT}'; check the process is the "
+                    "colloquyd you expect before pointing clients at it, or "
+                    "pick another port: COLLOQUY_HTTP_PORT=<port> colloquy serve)")
+        elif e.errno == errno.EACCES:
+            why = "permission denied (ports below 1024 need privileges)"
+            hint = "COLLOQUY_HTTP_PORT=7777 colloquy serve"
+        else:
+            why = e.strerror or str(e)
+            hint = ("unset COLLOQUY_HTTP_HOST to bind 127.0.0.1, or check "
+                    "the address exists on this host")
+        log(f"colloquyd: cannot bind {HOST}:{PORT}: {why}\n  try: {hint}",
+              file=sys.stderr, flush=True)
+        sys.exit(1)
+
+
+def main():
+    global TRUST_DOMAIN
+    _port_guard()
+    _bind_guard()
+    try:
+        core.env_trust_domain()
+    except ValueError as e:
+        log(f"colloquyd: {e}", file=sys.stderr, flush=True)
+        sys.exit(2)
+    try:
+        coredb.ensure_store_dir(DB_PATH)
+        with _db_lock:
+            coredb.ensure_db(_db)
+            TRUST_DOMAIN = core.trust_domain(_db)
+    except sqlite3.Error as e:
+        _store_die(coredb.describe_error(e, DB_PATH))
+    threading.Thread(target=_wal_checkpoint_loop, daemon=True).start()
+    endpoint = f"unix:{SOCKET_PATH}" if SOCKET_PATH else f"http://{HOST}:{PORT}"
+    log(f"[colloquyd] serving {DB_PATH} on {endpoint}"
+          f" (db path from {DB_SOURCE}; trust domain {TRUST_DOMAIN[0]}"
+          f" from {TRUST_DOMAIN[1]})", flush=True)
+    if SOCKET_PATH:
+        _socket_prepare()
+        try:
+            server = ThreadingUnixServer(SOCKET_PATH, Handler)
+            os.chmod(SOCKET_PATH, 0o600)
+        except OSError as e:
+            _socket_die(e.strerror or str(e), "check the directory exists and is yours", 1)
+        sock_ino = os.lstat(SOCKET_PATH).st_ino
+        where, who = f"unix:{SOCKET_PATH}", "only your account (mode 0600)"
+    else:
+        server_cls = ThreadingServer
+        if ":" in HOST:
+            server_cls = type("ThreadingServer6", (ThreadingServer,), {"address_family": socket.AF_INET6})
+        server = _bind_or_die(server_cls)
+        port = server.server_address[1]
+        where = f"[{HOST}]:{port}" if ":" in HOST else f"{HOST}:{port}"
+        who = ("any local account on this host" if _is_loopback_host(HOST)
+               else "anyone who can reach this address")
+    log(f"colloquyd: listening on {where} — {who} can read and post; "
+          "see SECURITY.md", file=sys.stderr, flush=True)
+    def stop(signum, frame):
+        log(f"signal {signal.Signals(signum).name}")
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    log("start")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        log("stop")
+        server.server_close()
+        if SOCKET_PATH:
+            try:
+                if os.lstat(SOCKET_PATH).st_ino == sock_ino:
+                    os.unlink(SOCKET_PATH)
+            except OSError:
+                pass
+
+
+if __name__ == "__main__":
+    main()
